@@ -1,0 +1,2623 @@
+-- Roblox Studio / Client-side Compact Plate & RC Controller (LocalScript)
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+if not player then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	player = Players.LocalPlayer
+end
+
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- 既存のGUI・プレート・RenderStepを掃除
+local existingGui = playerGui:FindFirstChild("CompactPlateRCGui")
+if existingGui then
+	existingGui:Destroy()
+end
+
+local existingPlate = workspace:FindFirstChild("CompactRCPlate")
+if existingPlate then
+	existingPlate:Destroy()
+end
+
+for _, bindName in ipairs({
+	"SyncCameraRotationOnly",
+	"ForceCameraDirection",
+	"CompactPlateCameraFollow",
+}) do
+	pcall(function()
+		RunService:UnbindFromRenderStep(bindName)
+	end)
+end
+
+-- 状態変数
+local platePart = nil
+local attachedData = {}
+local isWeldedState = false
+local isRcMode = false
+local facePlateDir = false
+local rollingEnabled = false
+local lowAltLimitEnabled = false
+local isCollapsed = false
+
+local holdState = {
+	forward = false,
+	backward = false,
+	turnLeft = false,
+	turnRight = false,
+	up = false,
+	down = false,
+}
+
+-- 速度・角度設定
+local moveSpeed = 24
+local turnSpeed = 50
+local verticalSpeed = 20
+local rollStrengthPercent = 100
+local pitchStrengthPercent = 100
+local MAX_ROLL_DEG = 180
+local MAX_PITCH_DEG = 180
+local TILT_LOCK_THRESHOLD_DEG = 15
+local LOW_ALT_THRESHOLD_STUDS = 15
+local LOW_ALT_MAX_VERT_SPEED = 5
+
+-- 移動・加減速状態
+local currentMoveSpeed = 0
+local accelProgressDist = 0
+local decelRemainingDist = 0
+local lastFwdBwdSign = 0
+local isDeceleratingNow = false
+local currentVertSpeedSigned = 0
+local currentYawDegPerSec = 0
+local currentHeadingYawRad = 0
+local targetCF = nil
+local currentRollDeg = 0
+local rollAccelElapsed = 0
+local rollAccelStartDeg = 0
+local rollAccelTargetDeg = 0
+local rollAccelActive = false
+local currentPitchDeg = 0
+local currentPitchRateDeg = 0
+local isExternalMoved = false
+local currentLinearVel = Vector3.zero
+local currentAngularVel = Vector3.zero
+
+-- カメラ同期状態
+local PLATE_CAM_BIND_NAME = "SyncCameraRotationOnly"
+local lockedCamHeightOffset = nil
+local lockedCamTotalDist = nil
+local plateCamBound = false
+local MIN_PLATE_CAM_DIST = 0.5
+local MAX_PLATE_CAM_DIST = 128
+local desiredPlateCamDist = nil
+local lastCamFocusPos = nil
+local lastCamPos = nil
+
+-- ライダー固定状態
+local weldedRiderData = nil
+local zeroSpeedElapsed = 0
+
+local function extractYawFromLookVector(lookVec)
+	local flat = Vector3.new(lookVec.X, 0, lookVec.Z)
+	if flat.Magnitude < 1e-4 then
+		return 0
+	end
+	flat = flat.Unit
+	return math.atan2(-flat.X, -flat.Z)
+end
+
+local function computeTargetRollDeg(speedStudPerSec, yawDegPerSecSigned, isRollingActive, isMovingFwdBwd, isTurningActive)
+	local rollMult = (rollStrengthPercent or 0) / 100
+	if not isRollingActive or not isMovingFwdBwd or not isTurningActive or speedStudPerSec <= 0.001 or math.abs(yawDegPerSecSigned) <= 0.001 or rollMult <= 0 then
+		return 0
+	end
+	local turnSign = (yawDegPerSecSigned < 0) and -1 or 1
+	local v = math.abs(speedStudPerSec)
+	local omegaDeg = math.abs(yawDegPerSecSigned)
+	local tanTheta = (v * omegaDeg * math.pi) / (180 * 9.80665)
+	local baseRollDeg = math.atan(tanTheta) * (180 / math.pi)
+	local scaledRollDeg = math.clamp(baseRollDeg * rollMult, 0, MAX_ROLL_DEG)
+	return scaledRollDeg * turnSign
+end
+
+local function stepPitchDeg(curPitchDeg, curPitchRateDeg, horizSpeedStudPerSec, vertSpeedSigned, fwdBwdSign, isMovingFwdBwd, isEnabled, dt)
+	local safeDt = math.max(dt or 0, 0)
+	local pitchMult = (pitchStrengthPercent or 0) / 100
+	local vertSign = 0
+	if math.abs(vertSpeedSigned) > 1e-4 then
+		vertSign = (vertSpeedSigned > 0) and 1 or -1
+	end
+	local isActiveClimbOrDive = isEnabled and isMovingFwdBwd and (vertSign ~= 0) and (pitchMult > 0)
+	if not isActiveClimbOrDive or safeDt <= 0 then
+		local returnAlpha = 1 - math.exp(-7.5 * safeDt)
+		local nextPitch = curPitchDeg * (1 - returnAlpha)
+		if math.abs(nextPitch) < 0.005 then
+			nextPitch = 0
+		end
+		return nextPitch, 0
+	end
+	local moveSign = (fwdBwdSign and fwdBwdSign < 0) and -1 or 1
+	local effectivePitchSign = vertSign * moveSign
+	local horizSpeed = math.max(math.abs(horizSpeedStudPerSec), 0.001)
+	local absVertSpeed = math.abs(vertSpeedSigned)
+	local flightSpeed = math.sqrt((horizSpeed * horizSpeed) + (absVertSpeed * absVertSpeed))
+	local sinRatio = math.clamp(absVertSpeed / math.max(flightSpeed, 0.001), 0, 1)
+	local basePitchDeg = math.deg(math.asin(sinRatio))
+	local scaledMagDeg = math.clamp(basePitchDeg * pitchMult, 0, MAX_PITCH_DEG)
+	local targetSignedDeg = effectivePitchSign * scaledMagDeg
+	local alpha = 1 - math.exp(-10.0 * safeDt)
+	local nextPitchDeg = curPitchDeg + (targetSignedDeg - curPitchDeg) * alpha
+	return nextPitchDeg, 0
+end
+
+-- 既存垂直加速ロジック
+local function stepVerticalVelocity(curVelSigned, vertInput, maxVertSpeed, dt)
+	if dt <= 0 or maxVertSpeed <= 0 then
+		return 0
+	end
+	if vertInput > 0 then
+		if curVelSigned < 0 then
+			local decelTime = math.min(1.0, (maxVertSpeed / 10) * 0.1)
+			local decelRate = (decelTime > 0.0001) and (maxVertSpeed / decelTime) or math.huge
+			local nextV = math.min(0, curVelSigned + decelRate * dt)
+			if nextV < 0 then
+				return nextV
+			end
+			curVelSigned = 0
+		end
+		local accelTime = math.min(2.0, (maxVertSpeed / 10) * 0.2)
+		if accelTime <= 0.0001 then
+			return maxVertSpeed
+		end
+		local accelRate = maxVertSpeed / accelTime
+		return math.min(maxVertSpeed, curVelSigned + accelRate * dt)
+	elseif vertInput < 0 then
+		if curVelSigned > 0 then
+			local decelTime = math.min(1.5, (maxVertSpeed / 10) * 0.15)
+			local decelRate = (decelTime > 0.0001) and (maxVertSpeed / decelTime) or math.huge
+			local nextV = math.max(0, curVelSigned - decelRate * dt)
+			if nextV > 0 then
+				return nextV
+			end
+			curVelSigned = 0
+		end
+		local accelTime = math.min(1.5, (maxVertSpeed / 10) * 0.15)
+		if accelTime <= 0.0001 then
+			return -maxVertSpeed
+		end
+		local accelRate = maxVertSpeed / accelTime
+		return math.max(-maxVertSpeed, curVelSigned - accelRate * dt)
+	else
+		if curVelSigned > 0.0001 then
+			local decelTime = math.min(1.5, (maxVertSpeed / 10) * 0.15)
+			if decelTime <= 0.0001 then
+				return 0
+			end
+			local decelRate = maxVertSpeed / decelTime
+			return math.max(0, curVelSigned - decelRate * dt)
+		elseif curVelSigned < -0.0001 then
+			local decelTime = math.min(1.0, (maxVertSpeed / 10) * 0.1)
+			if decelTime <= 0.0001 then
+				return 0
+			end
+			local decelRate = maxVertSpeed / decelTime
+			return math.min(0, curVelSigned + decelRate * dt)
+		else
+			return 0
+		end
+	end
+end
+
+-- 15スタッド以内で垂直移動速度を5にする滑らかな減速・復帰ステップ
+local function stepVerticalVelocityWithLowAlt(curVelSigned, vertInput, maxVertSpeed, altDist, isLowAltMode, dt)
+	if dt <= 0 or maxVertSpeed <= 0 then
+		return 0
+	end
+	local inLowAltZone = isLowAltMode and (altDist ~= nil) and (altDist <= LOW_ALT_THRESHOLD_STUDS)
+	local effectiveMaxSpeed = inLowAltZone and math.min(maxVertSpeed, LOW_ALT_MAX_VERT_SPEED) or maxVertSpeed
+	local targetVel = vertInput * effectiveMaxSpeed
+
+	if inLowAltZone and math.abs(curVelSigned) > LOW_ALT_MAX_VERT_SPEED + 1e-4 then
+		local sign = (curVelSigned > 0) and 1 or -1
+		local cappedTarget = sign * math.min(LOW_ALT_MAX_VERT_SPEED, math.abs(targetVel) > 0 and LOW_ALT_MAX_VERT_SPEED or LOW_ALT_MAX_VERT_SPEED)
+		if vertInput == 0 then
+			cappedTarget = sign * LOW_ALT_MAX_VERT_SPEED
+		elseif (vertInput > 0 and curVelSigned < 0) or (vertInput < 0 and curVelSigned > 0) then
+			cappedTarget = 0
+		end
+		local speedDiff = math.abs(curVelSigned - cappedTarget)
+		local rawTime = (speedDiff / 50) * 0.15
+		local transitionTime = math.min(0.5, math.max(rawTime, 1e-4))
+		local stepDelta = (speedDiff / transitionTime) * dt
+		if stepDelta >= speedDiff then
+			return cappedTarget
+		end
+		return curVelSigned + ((cappedTarget > curVelSigned) and stepDelta or -stepDelta)
+	end
+
+	return stepVerticalVelocity(curVelSigned, vertInput, effectiveMaxSpeed, dt)
+end
+
+local function stepYawVelocity(curYawDeg, yawInput, maxTurnSpeedDeg, dt)
+	if maxTurnSpeedDeg <= 0 or yawInput == 0 then
+		return 0
+	end
+	return yawInput * maxTurnSpeedDeg
+end
+
+local function clearAttached()
+	attachedData = {}
+end
+
+local function registerAttached()
+	if not platePart or not platePart.Parent then
+		return 0
+	end
+	local addedCount = 0
+	local plate = platePart
+	local pSize = plate.Size
+	local pCF = plate.CFrame
+	local thickness = 2.5
+	local faceBoxes = {
+		{size = Vector3.new(pSize.X, thickness, pSize.Z), posCF = pCF * CFrame.new(0, (pSize.Y / 2) + (thickness / 2), 0)},
+		{size = Vector3.new(pSize.X, thickness, pSize.Z), posCF = pCF * CFrame.new(0, -(pSize.Y / 2) - (thickness / 2), 0)},
+		{size = Vector3.new(pSize.X, pSize.Y, thickness), posCF = pCF * CFrame.new(0, 0, -(pSize.Z / 2) - (thickness / 2))},
+		{size = Vector3.new(pSize.X, pSize.Y, thickness), posCF = pCF * CFrame.new(0, 0, (pSize.Z / 2) + (thickness / 2))},
+		{size = Vector3.new(thickness, pSize.Y, pSize.Z), posCF = pCF * CFrame.new(-(pSize.X / 2) - (thickness / 2), 0, 0)},
+		{size = Vector3.new(thickness, pSize.Y, pSize.Z), posCF = pCF * CFrame.new((pSize.X / 2) + (thickness / 2), 0, 0)},
+	}
+	for _, box in ipairs(faceBoxes) do
+		local minP = box.posCF.Position - box.size / 2
+		local maxP = box.posCF.Position + box.size / 2
+		local region = Region3.new(
+			Vector3.new(math.min(minP.X, maxP.X), math.min(minP.Y, maxP.Y), math.min(minP.Z, maxP.Z)),
+			Vector3.new(math.max(minP.X, maxP.X), math.max(minP.Y, maxP.Y), math.max(minP.Z, maxP.Z))
+		)
+		for _, p in ipairs(workspace:FindPartsInRegion3WithIgnoreList(region, {plate}, 100)) do
+			if p:IsA("BasePart") and not p.Anchored and p.Name ~= "CompactRCPlate" and p.Name ~= "VisualLine" and p.Name ~= "VisualDot" then
+				local isChar = false
+				if player.Character and p:IsDescendantOf(player.Character) then
+					isChar = true
+				end
+				if not isChar then
+					local alreadyAdded = false
+					for _, ap in ipairs(attachedData) do
+						if ap.part == p then
+							alreadyAdded = true
+							break
+						end
+					end
+					if not alreadyAdded then
+						local offsetCF = plate.CFrame:Inverse() * p.CFrame
+						table.insert(attachedData, {
+							part = p,
+							offsetCF = offsetCF,
+							lastPos = p.Position,
+						})
+						addedCount = addedCount + 1
+					end
+				end
+			end
+		end
+	end
+	return addedCount
+end
+
+local function updateAttachedParts(dt, linearVel, angularVel)
+	if not attachedData or isExternalMoved then
+		return
+	end
+	if not platePart or not platePart.Parent then
+		return
+	end
+	local plateCF = platePart.CFrame
+	local platePos = plateCF.Position
+	local linV = linearVel or Vector3.zero
+	local angV = angularVel or Vector3.zero
+	for i = #attachedData, 1, -1 do
+		local info = attachedData[i]
+		local p = info.part
+		if p and p.Parent then
+			local nextCF = plateCF * info.offsetCF
+			p.CFrame = nextCF
+			local r = nextCF.Position - platePos
+			p.AssemblyLinearVelocity = linV + angV:Cross(r)
+			p.AssemblyAngularVelocity = angV
+			info.lastPos = nextCF.Position
+		else
+			table.remove(attachedData, i)
+		end
+	end
+end
+
+local function getCarrierParts()
+	local carriers = {}
+	if platePart and platePart.Parent then
+		table.insert(carriers, platePart)
+	end
+	for _, info in ipairs(attachedData) do
+		if info.part and info.part.Parent then
+			table.insert(carriers, info.part)
+		end
+	end
+	return carriers
+end
+
+local function isRiderOnCarrier(pos, carrierCF, carrierSize, hipOffset)
+	local localPos = carrierCF:PointToObjectSpace(pos)
+	local halfX = carrierSize.X * 0.5 + 1.15
+	local halfZ = carrierSize.Z * 0.5 + 1.15
+	local topY = carrierSize.Y * 0.5
+	local footY = localPos.Y - hipOffset
+	local withinXZ = (math.abs(localPos.X) <= halfX) and (math.abs(localPos.Z) <= halfZ)
+	local nearTopY = (footY >= topY - 1.8) and (footY <= topY + 2.4)
+	return withinXZ and nearTopY
+end
+
+local function releaseWeldedRider()
+	if weldedRiderData then
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hum and hum.Parent then
+			if weldedRiderData.prevWalkSpeed then
+				hum.WalkSpeed = weldedRiderData.prevWalkSpeed
+			end
+			if weldedRiderData.prevPlatformStand ~= nil then
+				hum.PlatformStand = weldedRiderData.prevPlatformStand
+			end
+			hum:Move(Vector3.zero, false)
+		end
+		if hrp and hrp.Parent then
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end
+		weldedRiderData = nil
+	end
+end
+
+local function syncRidersWithPlateDelta(prevPlateCF, newPlateCF, dt, isMoving, isDecelPhase, activeDecelSpd, plateVel, isVertMoving, isTurningMoving)
+	local carriers = getCarrierParts()
+	if #carriers == 0 or not prevPlateCF or not newPlateCF then
+		zeroSpeedElapsed = 0
+		releaseWeldedRider()
+		return
+	end
+	local isTiltOver15 = rollingEnabled and ((math.abs(currentRollDeg) > TILT_LOCK_THRESHOLD_DEG) or (math.abs(currentPitchDeg) > TILT_LOCK_THRESHOLD_DEG))
+	local weldConditionActive = (moveSpeed >= 71)
+		or (verticalSpeed >= 51 and (isVertMoving == true))
+		or (turnSpeed >= 91 and (isTurningMoving == true))
+		or isTiltOver15
+	if not weldConditionActive then
+		zeroSpeedElapsed = 0
+		releaseWeldedRider()
+	end
+	local safeDt = math.max(dt, 1e-4)
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Include
+	rayParams.FilterDescendantsInstances = carriers
+	local deltaTransform = newPlateCF * prevPlateCF:Inverse()
+	local framePlateDisp = newPlateCF.Position - prevPlateCF.Position
+	local measuredPlateVel = (dt > 0) and (framePlateDisp / safeDt) or (plateVel or Vector3.zero)
+	local measuredPlateHorizVel = Vector3.new(measuredPlateVel.X, 0, measuredPlateVel.Z)
+	local measuredPlateHorizSpeed = measuredPlateHorizVel.Magnitude
+	local measuredPlateTotalSpeed = measuredPlateVel.Magnitude
+	local isZeroSpeed = (not isMoving) or (measuredPlateTotalSpeed <= 0.05 and (activeDecelSpd or 0) <= 0.05 and not isTurningMoving)
+	if isZeroSpeed then
+		zeroSpeedElapsed = zeroSpeedElapsed + math.max(dt, 0)
+	else
+		zeroSpeedElapsed = 0
+	end
+	local shouldReleaseWeld = (not weldConditionActive) or (isZeroSpeed and (zeroSpeedElapsed >= 0.1))
+	if shouldReleaseWeld then
+		releaseWeldedRider()
+	end
+	local deltaYaw = 0
+	do
+		local prevFlat = Vector3.new(prevPlateCF.LookVector.X, 0, prevPlateCF.LookVector.Z)
+		local newFlat = Vector3.new(newPlateCF.LookVector.X, 0, newPlateCF.LookVector.Z)
+		if prevFlat.Magnitude > 0.001 and newFlat.Magnitude > 0.001 then
+			prevFlat = prevFlat.Unit
+			newFlat = newFlat.Unit
+			local crossY = prevFlat:Cross(newFlat).Y
+			local dot = math.clamp(prevFlat:Dot(newFlat), -1, 1)
+			deltaYaw = math.atan2(crossY, dot)
+		end
+	end
+	local baseFollowStrength = ((0.0125 * 1.05) * 0.7) * 0.5
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	if hrp and humanoid and humanoid.Health > 0 then
+		local state = humanoid:GetState()
+		local isJumpingOrFreefall = (state == Enum.HumanoidStateType.Jumping) or (state == Enum.HumanoidStateType.Freefall)
+		local hipOffset = humanoid.HipHeight + (hrp.Size.Y * 0.5)
+		local curHrpCF = hrp.CFrame
+		local curPos = curHrpCF.Position
+		local curVel = hrp.AssemblyLinearVelocity
+		local moveDir = humanoid.MoveDirection
+		local walkVel = (moveDir.Magnitude > 0.05) and (moveDir * humanoid.WalkSpeed) or Vector3.zero
+		local rayOrigin = curPos + Vector3.new(0, 1.0, 0)
+		local rayDir = Vector3.new(0, -5.5, 0)
+		local result = workspace:Raycast(rayOrigin, rayDir, rayParams)
+		local matchedCarrier = result and result.Instance or nil
+		local surfaceTopY = result and result.Position.Y or nil
+		if not matchedCarrier then
+			local predictedPos = deltaTransform:PointToWorldSpace(curPos)
+			result = workspace:Raycast(predictedPos + Vector3.new(0, 1.0, 0), rayDir, rayParams)
+			if result and result.Instance then
+				matchedCarrier = result.Instance
+				surfaceTopY = result.Position.Y
+			end
+		end
+		if not matchedCarrier then
+			for _, cPart in ipairs(carriers) do
+				local cCF = cPart.CFrame
+				local prevCCF = (cPart == platePart) and prevPlateCF or cCF
+				if isRiderOnCarrier(curPos, cCF, cPart.Size, hipOffset) or isRiderOnCarrier(curPos, prevCCF, cPart.Size, hipOffset) then
+					matchedCarrier = cPart
+					local localPt = cCF:PointToObjectSpace(curPos)
+					surfaceTopY = cCF:PointToWorldSpace(Vector3.new(localPt.X, cPart.Size.Y * 0.5, localPt.Z)).Y
+					break
+				end
+			end
+		end
+		if weldedRiderData and not shouldReleaseWeld then
+			matchedCarrier = matchedCarrier or weldedRiderData.carrier or platePart
+		end
+		if matchedCarrier then
+			local carriedPos = deltaTransform:PointToWorldSpace(curPos)
+			local fullDisp = carriedPos - curPos
+			local fullHorizDisp = Vector3.new(fullDisp.X, 0, fullDisp.Z)
+			local currentInstantPlateSpeed = isDecelPhase
+				and math.min(measuredPlateHorizSpeed, activeDecelSpd or measuredPlateHorizSpeed)
+				or math.max(measuredPlateHorizSpeed, activeDecelSpd or 0)
+			if isDecelPhase and (activeDecelSpd or 0) <= 0.08 then
+				currentInstantPlateSpeed = 0
+			end
+			local horizVel = Vector3.new(curVel.X, 0, curVel.Z)
+			local currentRiderSpeed = horizVel.Magnitude
+			local exactPointVel = (dt > 0) and (fullDisp / safeDt) or Vector3.zero
+			local plateMatchHoriz = (measuredPlateHorizSpeed > 0.01) and measuredPlateHorizVel or Vector3.new(exactPointVel.X, 0, exactPointVel.Z)
+			local shouldWeldNow = weldConditionActive and (not shouldReleaseWeld) and (isMoving or (weldedRiderData ~= nil))
+			if shouldWeldNow then
+				if not weldedRiderData then
+					weldedRiderData = {
+						carrier = matchedCarrier,
+						offsetCF = newPlateCF:Inverse() * curHrpCF,
+						prevWalkSpeed = humanoid.WalkSpeed,
+						prevPlatformStand = humanoid.PlatformStand,
+					}
+					humanoid.PlatformStand = true
+				else
+					weldedRiderData.carrier = matchedCarrier
+				end
+				local weldedCF = newPlateCF * weldedRiderData.offsetCF
+				hrp.CFrame = weldedCF
+				local rVec = weldedCF.Position - newPlateCF.Position
+				local linV = (measuredPlateTotalSpeed > 0.01) and measuredPlateVel or exactPointVel
+				local angV = currentAngularVel or Vector3.zero
+				hrp.AssemblyLinearVelocity = linV + angV:Cross(rVec)
+				hrp.AssemblyAngularVelocity = angV
+			elseif isMoving and dt > 0 then
+				local speedScaleBoost = math.clamp(currentInstantPlateSpeed / 12, 1, 24)
+				local effectiveFollow = math.clamp(baseFollowStrength * speedScaleBoost * 0.7, baseFollowStrength, 0.35)
+				local isAtMaxSpeed = (not isDecelPhase) and (moveSpeed > 0) and (currentInstantPlateSpeed >= moveSpeed - 0.15)
+				if isAtMaxSpeed then
+					effectiveFollow = effectiveFollow * 0.3
+				end
+				local followAlpha = effectiveFollow
+				if isDecelPhase then
+					local speedRatio = math.clamp(currentInstantPlateSpeed / math.max(moveSpeed, 0.001), 0, 1)
+					followAlpha = math.clamp(effectiveFollow * (0.45 + 0.55 * speedRatio), 0.02, 0.35)
+				end
+				local softHorizPos = curPos + fullHorizDisp * followAlpha
+				local nextPos = Vector3.new(softHorizPos.X, curPos.Y, softHorizPos.Z)
+				if surfaceTopY then
+					local minSafeY = surfaceTopY + hipOffset - 0.05
+					if not isJumpingOrFreefall and nextPos.Y < minSafeY then
+						nextPos = Vector3.new(nextPos.X, minSafeY, nextPos.Z)
+					end
+				end
+				local rotOnly = curHrpCF.Rotation
+				if math.abs(deltaYaw) > 1e-6 then
+					rotOnly = CFrame.Angles(0, deltaYaw * followAlpha, 0) * rotOnly
+				end
+				hrp.CFrame = CFrame.new(nextPos) * rotOnly
+				local yVel = curVel.Y
+				if not isJumpingOrFreefall then
+					if exactPointVel.Y >= 0 then
+						yVel = math.max(0, exactPointVel.Y)
+					else
+						yVel = exactPointVel.Y
+					end
+				end
+				local targetHorizVel = walkVel + plateMatchHoriz * (1 - followAlpha)
+				if isDecelPhase then
+					local allowedSpeed = currentInstantPlateSpeed + walkVel.Magnitude * 0.1
+					if currentRiderSpeed > allowedSpeed then
+						local brakeRatio = 0.95
+						local slowedSpd = currentRiderSpeed + (allowedSpeed - currentRiderSpeed) * brakeRatio
+						if slowedSpd < 0.12 and currentInstantPlateSpeed < 0.12 then
+							slowedSpd = 0
+						end
+						local velDir = (currentRiderSpeed > 0.001) and horizVel.Unit or plateMatchHoriz.Unit
+						targetHorizVel = velDir * math.max(0, slowedSpd)
+					end
+				elseif currentRiderSpeed > math.max(currentInstantPlateSpeed + humanoid.WalkSpeed + 1.0, humanoid.WalkSpeed + 2.0) then
+					local capSpd = math.max(currentInstantPlateSpeed + walkVel.Magnitude * 0.25, humanoid.WalkSpeed)
+					targetHorizVel = horizVel.Unit * capSpd
+				end
+				hrp.AssemblyLinearVelocity = Vector3.new(targetHorizVel.X, yVel, targetHorizVel.Z)
+				hrp.AssemblyAngularVelocity = Vector3.zero
+			else
+				if surfaceTopY then
+					local minSafeY = surfaceTopY + hipOffset - 0.05
+					if not isJumpingOrFreefall and curPos.Y < minSafeY then
+						hrp.CFrame = CFrame.new(curPos.X, minSafeY, curPos.Z) * curHrpCF.Rotation
+					end
+				end
+				local yVel = curVel.Y
+				if not isJumpingOrFreefall then
+					yVel = 0
+				end
+				local targetStopHoriz = walkVel
+				local maxIdleSpeed = humanoid.WalkSpeed + 0.05
+				if currentRiderSpeed > maxIdleSpeed then
+					local stoppedSpd = currentRiderSpeed * 0.05
+					if stoppedSpd < 0.1 then
+						stoppedSpd = 0
+					end
+					targetStopHoriz = (currentRiderSpeed > 0.001) and (horizVel.Unit * stoppedSpd) or Vector3.zero
+				elseif walkVel.Magnitude < 0.05 then
+					targetStopHoriz = Vector3.zero
+				end
+				hrp.AssemblyLinearVelocity = Vector3.new(targetStopHoriz.X, yVel, targetStopHoriz.Z)
+				hrp.AssemblyAngularVelocity = Vector3.zero
+			end
+		elseif weldedRiderData then
+			releaseWeldedRider()
+		end
+	end
+end
+
+local function stepConstantAccelSpeed(curSpeed, maxSpeed, progressDist, accelDist, dt)
+	if maxSpeed <= 0 then
+		return 0, 0
+	end
+	if accelDist <= 0.001 then
+		return maxSpeed, accelDist
+	end
+	local ratio = math.clamp(progressDist / accelDist, 0, 1)
+	local minStartSpeed = math.min(maxSpeed * 0.1, 2)
+	local speed = math.clamp(minStartSpeed + (maxSpeed - minStartSpeed) * ratio, 0, maxSpeed)
+	local nextProgress = math.min(accelDist, progressDist + speed * dt)
+	if nextProgress >= accelDist then
+		speed = maxSpeed
+	end
+	return speed, nextProgress
+end
+
+local function stepDistanceDecelSpeed(curSpeed, maxSpeed, remainingDist, decelDist, dt)
+	if curSpeed <= 0.01 or maxSpeed <= 0 then
+		return 0, 0
+	end
+	if decelDist <= 0.001 then
+		return 0, 0
+	end
+	local ratio = math.clamp(remainingDist / decelDist, 0, 1)
+	local targetDecelSpeed = math.min(curSpeed, maxSpeed * math.sqrt(math.max(ratio, 0)))
+	local minDecelRate = (curSpeed * curSpeed) / math.max(2 * math.max(remainingDist, dt * math.max(curSpeed, 1)), 0.05)
+	local nextSpeed = math.max(0, math.min(targetDecelSpeed, curSpeed - minDecelRate * dt))
+	local stepDist = math.min(remainingDist, ((curSpeed + nextSpeed) * 0.5) * dt)
+	local nextRemaining = math.max(0, remainingDist - stepDist)
+	if nextRemaining <= 0.002 or nextSpeed < 0.08 then
+		return 0, 0
+	end
+	return nextSpeed, nextRemaining
+end
+
+local function isFirstPersonCamera(camera, distOverride)
+	if not camera then
+		return false
+	end
+	if player.CameraMode == Enum.CameraMode.LockFirstPerson then
+		return true
+	end
+	if distOverride ~= nil then
+		return distOverride <= 1.15
+	end
+	local focusPos = camera.Focus.Position
+	local camPos = camera.CFrame.Position
+	if (camPos - focusPos).Magnitude <= 1.15 then
+		return true
+	end
+	local char = player.Character
+	local head = char and char:FindFirstChild("Head")
+	if head and head:IsA("BasePart") and (camPos - head.Position).Magnitude <= 1.15 then
+		return true
+	end
+	return false
+end
+
+local function extractCurrentPitchRad(camCF)
+	local look = camCF.LookVector
+	local horizMag = math.sqrt(look.X * look.X + look.Z * look.Z)
+	local pitch = math.atan2(look.Y, math.max(horizMag, 1e-5))
+	return math.clamp(pitch, math.rad(-80), math.rad(80))
+end
+
+local function stopPlateCameraSync()
+	lockedCamHeightOffset = nil
+	lockedCamTotalDist = nil
+	desiredPlateCamDist = nil
+	lastCamFocusPos = nil
+	lastCamPos = nil
+	plateCamBound = false
+	pcall(function()
+		RunService:UnbindFromRenderStep(PLATE_CAM_BIND_NAME)
+	end)
+	local camera = workspace.CurrentCamera
+	if camera then
+		pcall(function()
+			camera.CameraType = Enum.CameraType.Custom
+		end)
+	end
+end
+
+local function applyPlateCameraStep()
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	if not facePlateDir or not platePart or not platePart.Parent then
+		facePlateDir = false
+		stopPlateCameraSync()
+		return
+	end
+	if camera.CameraType ~= Enum.CameraType.Custom then
+		pcall(function()
+			camera.CameraType = Enum.CameraType.Custom
+		end)
+	end
+	local plateFlatLook = Vector3.new(-math.sin(currentHeadingYawRad), 0, -math.cos(currentHeadingYawRad))
+	if plateFlatLook.Magnitude < 0.001 then
+		plateFlatLook = Vector3.new(0, 0, -1)
+	else
+		plateFlatLook = plateFlatLook.Unit
+	end
+	local focusPos = camera.Focus.Position
+	local rawOffset = camera.CFrame.Position - focusPos
+	if lastCamFocusPos and lastCamPos then
+		local focusDelta = focusPos - lastCamFocusPos
+		local playerMovedCam = (camera.CFrame.Position - (lastCamPos + focusDelta)).Magnitude
+		if playerMovedCam > 0.02 then
+			local newDist = (camera.CFrame.Position - focusPos).Magnitude
+			if newDist >= 0.05 then
+				desiredPlateCamDist = math.clamp(newDist, MIN_PLATE_CAM_DIST, MAX_PLATE_CAM_DIST)
+			end
+		end
+	end
+	if desiredPlateCamDist == nil then
+		local initDist = rawOffset.Magnitude
+		if initDist < 0.05 then
+			initDist = 8
+		end
+		desiredPlateCamDist = math.clamp(initDist, MIN_PLATE_CAM_DIST, MAX_PLATE_CAM_DIST)
+	end
+	if isFirstPersonCamera(camera, desiredPlateCamDist) then
+		lockedCamHeightOffset = nil
+		lockedCamTotalDist = nil
+		local char = player.Character
+		local head = char and char:FindFirstChild("Head")
+		local eyePos = camera.CFrame.Position
+		if head and head:IsA("BasePart") then
+			eyePos = head.Position + Vector3.new(0, 0.25, 0)
+		end
+		if rollingEnabled then
+			local headingCF = CFrame.lookAt(eyePos, eyePos + plateFlatLook)
+			local flatRight = headingCF.RightVector
+			local flatFwd = headingCF.LookVector
+			local pitchRot = CFrame.fromAxisAngle(flatRight, math.rad(currentPitchDeg))
+			local rollRot = CFrame.fromAxisAngle(flatFwd, math.rad(-currentRollDeg))
+			camera.CFrame = CFrame.new(eyePos) * (rollRot * pitchRot * headingCF.Rotation)
+		else
+			local curPitchRad = extractCurrentPitchRad(camera.CFrame)
+			local yawCF = CFrame.lookAt(Vector3.zero, plateFlatLook)
+			local rightVec = yawCF.RightVector
+			local pitchedDir = CFrame.fromAxisAngle(rightVec, curPitchRad):VectorToWorldSpace(plateFlatLook)
+			camera.CFrame = CFrame.lookAt(eyePos, eyePos + pitchedDir)
+		end
+		lastCamFocusPos = camera.Focus.Position
+		lastCamPos = camera.CFrame.Position
+		return
+	end
+	local offset = rawOffset
+	local currentDist = desiredPlateCamDist
+	if offset.Magnitude > 1e-4 then
+		offset = offset.Unit * currentDist
+	else
+		offset = -plateFlatLook * currentDist
+	end
+	if not rollingEnabled then
+		lockedCamHeightOffset = nil
+		lockedCamTotalDist = nil
+		local horizSq = math.max((currentDist * currentDist) - (offset.Y * offset.Y), 0.25)
+		local radiusXZ = math.sqrt(horizSq)
+		local horizDir = -plateFlatLook * radiusXZ
+		local targetPos = focusPos + Vector3.new(horizDir.X, offset.Y, horizDir.Z)
+		camera.CFrame = CFrame.lookAt(targetPos, focusPos)
+		lastCamFocusPos = camera.Focus.Position
+		lastCamPos = camera.CFrame.Position
+		return
+	end
+	if lockedCamHeightOffset == nil or lockedCamTotalDist == nil or math.abs(lockedCamTotalDist - currentDist) > 0.05 then
+		local prevDist = (lockedCamTotalDist and lockedCamTotalDist > 0.05) and lockedCamTotalDist or math.max(rawOffset.Magnitude, 0.5)
+		local yRatio = math.clamp(offset.Y / prevDist, -0.85, 0.85)
+		lockedCamTotalDist = currentDist
+		lockedCamHeightOffset = yRatio * currentDist
+	end
+	local camYOffset = lockedCamHeightOffset
+	local fixedDist = lockedCamTotalDist
+	local horizSq = math.max((fixedDist * fixedDist) - (camYOffset * camYOffset), 0.25)
+	local radiusXZ = math.sqrt(horizSq)
+	local horizDir = -plateFlatLook * radiusXZ
+	local targetPos = focusPos + Vector3.new(horizDir.X, camYOffset, horizDir.Z)
+	local baseCamCF = CFrame.lookAt(targetPos, focusPos)
+	local camRight = baseCamCF.RightVector
+	local camLook = baseCamCF.LookVector
+	local pitchRot = CFrame.fromAxisAngle(camRight, math.rad(currentPitchDeg))
+	local rollRot = CFrame.fromAxisAngle(camLook, math.rad(-currentRollDeg))
+	local tiltedRot = rollRot * pitchRot * (baseCamCF - baseCamCF.Position)
+	camera.CFrame = CFrame.new(targetPos) * tiltedRot
+	lastCamFocusPos = camera.Focus.Position
+	lastCamPos = camera.CFrame.Position
+end
+
+UserInputService.InputChanged:Connect(function(input)
+	if not facePlateDir or not platePart or not platePart.Parent then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseWheel then
+		local scrollDelta = input.Position.Z
+		if math.abs(scrollDelta) > 0 then
+			local baseDist = desiredPlateCamDist or 8
+			local step = math.max(baseDist * 0.18, 1.2)
+			desiredPlateCamDist = math.clamp(baseDist - (scrollDelta * step), MIN_PLATE_CAM_DIST, MAX_PLATE_CAM_DIST)
+			lockedCamTotalDist = nil
+			lockedCamHeightOffset = nil
+		end
+	end
+end)
+
+local function startPlateCameraSync()
+	if not platePart or not platePart.Parent then
+		facePlateDir = false
+		stopPlateCameraSync()
+		return
+	end
+	lockedCamHeightOffset = nil
+	lockedCamTotalDist = nil
+	desiredPlateCamDist = nil
+	lastCamFocusPos = nil
+	lastCamPos = nil
+	pcall(function()
+		RunService:UnbindFromRenderStep(PLATE_CAM_BIND_NAME)
+	end)
+	local boundOk = pcall(function()
+		RunService:BindToRenderStep(PLATE_CAM_BIND_NAME, Enum.RenderPriority.Camera.Value + 1, applyPlateCameraStep)
+	end)
+	plateCamBound = boundOk
+	pcall(applyPlateCameraStep)
+end
+
+local function setFacePlateMode(enabled)
+	if enabled and (not platePart or not platePart.Parent) then
+		enabled = false
+	end
+	facePlateDir = enabled
+	if facePlateDir then
+		startPlateCameraSync()
+	else
+		stopPlateCameraSync()
+	end
+end
+
+local function measurePlateGroundDistance(plate)
+	if not plate or not plate.Parent then
+		return nil
+	end
+	local bottomY = plate.Position.Y - (plate.Size.Y * 0.5)
+	local maxRayDist = 2000
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	local ignoreList = {plate}
+	if player.Character then
+		table.insert(ignoreList, player.Character)
+	end
+	for _, info in ipairs(attachedData) do
+		if info.part then
+			table.insert(ignoreList, info.part)
+		end
+	end
+	rayParams.FilterDescendantsInstances = ignoreList
+	local downResult = workspace:Raycast(Vector3.new(plate.Position.X, bottomY + 0.05, plate.Position.Z), Vector3.new(0, -maxRayDist, 0), rayParams)
+	if downResult then
+		return bottomY - downResult.Position.Y
+	end
+	local surfaceProbeResult = workspace:Raycast(Vector3.new(plate.Position.X, bottomY + 55, plate.Position.Z), Vector3.new(0, -60, 0), rayParams)
+	if surfaceProbeResult then
+		return bottomY - surfaceProbeResult.Position.Y
+	end
+	local upResult = workspace:Raycast(Vector3.new(plate.Position.X, bottomY + 0.05, plate.Position.Z), Vector3.new(0, maxRayDist, 0), rayParams)
+	if upResult then
+		return -(upResult.Position.Y - bottomY)
+	end
+	return nil
+end
+
+-- ================= GUI =================
+local GRAY_BTN_COLOR = Color3.fromRGB(62, 62, 68)
+local GRAY_BTN_ACTIVE_COLOR = Color3.fromRGB(84, 84, 92)
+local GRAY_BTN_DISABLED_COLOR = Color3.fromRGB(42, 42, 46)
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "CompactPlateRCGui"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 50
+screenGui.Parent = playerGui
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.new(0, 146, 0, 44)
+panel.Position = UDim2.new(0.5, -73, 0, 14)
+panel.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
+panel.BackgroundTransparency = 0.12
+panel.BorderSizePixel = 0
+panel.ClipsDescendants = true
+panel.Active = true
+panel.Parent = screenGui
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+
+local panelScale = Instance.new("UIScale")
+panelScale.Scale = 1
+panelScale.Parent = panel
+
+local dragBar = Instance.new("TextButton")
+dragBar.Size = UDim2.new(1, 0, 0, 20)
+dragBar.Position = UDim2.new(0, 0, 0, 0)
+dragBar.Text = "⠿ Control Panel"
+dragBar.TextSize = 10
+dragBar.Font = Enum.Font.GothamBold
+dragBar.TextColor3 = Color3.fromRGB(220, 220, 225)
+dragBar.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+dragBar.BackgroundTransparency = 0.35
+dragBar.BorderSizePixel = 0
+dragBar.AutoButtonColor = false
+dragBar.Active = true
+dragBar.ZIndex = 3
+dragBar.Parent = panel
+Instance.new("UICorner", dragBar).CornerRadius = UDim.new(0, 8)
+
+local collapseBtn = Instance.new("TextButton")
+collapseBtn.Size = UDim2.new(0, 20, 0, 18)
+collapseBtn.Position = UDim2.new(1, -22, 0, 1)
+collapseBtn.Text = "-"
+collapseBtn.TextSize = 12
+collapseBtn.Font = Enum.Font.GothamBold
+collapseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+collapseBtn.BackgroundColor3 = GRAY_BTN_COLOR
+collapseBtn.BackgroundTransparency = 1
+collapseBtn.TextTransparency = 1
+collapseBtn.BorderSizePixel = 0
+collapseBtn.Visible = false
+collapseBtn.Active = false
+collapseBtn.ZIndex = 4
+collapseBtn.Parent = panel
+Instance.new("UICorner", collapseBtn).CornerRadius = UDim.new(0, 5)
+
+local collapseBtnScale = Instance.new("UIScale")
+collapseBtnScale.Scale = 0.7
+collapseBtnScale.Parent = collapseBtn
+
+local panelContent = Instance.new("Frame")
+panelContent.Size = UDim2.new(1, 0, 1, -20)
+panelContent.Position = UDim2.new(0, 0, 0, 20)
+panelContent.BackgroundTransparency = 1
+panelContent.ClipsDescendants = true
+panelContent.Parent = panel
+
+local function makeActionBtn(text, yPos, bgColor)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -10, 0, 20)
+	b.Position = UDim2.new(0, 5, 0, yPos)
+	b.Text = text
+	b.TextSize = 10
+	b.Font = Enum.Font.GothamBold
+	b.TextColor3 = Color3.fromRGB(255, 255, 255)
+	b.BackgroundColor3 = bgColor or GRAY_BTN_COLOR
+	b.BorderSizePixel = 0
+	b.Parent = panelContent
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+	return b
+end
+
+local plateBtn = makeActionBtn("Spawn Plate", 2, GRAY_BTN_COLOR)
+local weldToggleBtn = makeActionBtn("Weld", 24, GRAY_BTN_COLOR)
+local rcToggleBtn = makeActionBtn("RC: OFF", 46, GRAY_BTN_COLOR)
+local facePlateBtn = makeActionBtn("Plate Cam: OFF", 68, GRAY_BTN_COLOR)
+local deletePlateBtn = makeActionBtn("Delete Plate", 90, GRAY_BTN_COLOR)
+local plateExtraButtons = {weldToggleBtn, rcToggleBtn, facePlateBtn, deletePlateBtn}
+
+local currentPanelHeight = 44
+local currentContentHeight = 24
+local plateExtraProgress = {0, 0, 0, 0}
+local collapseBtnProgress = 0
+local rcAnimProgress = 0
+local tiltControlsProgress = 0
+local mainPanelVisibleProgress = 1
+local panelBasePos = UDim2.new(0.5, -73, 0, 14)
+
+local rcMiniHolder = Instance.new("Frame")
+rcMiniHolder.Size = UDim2.new(0, 204, 0, 86)
+rcMiniHolder.Position = UDim2.new(0.5, -102, 0, 14)
+rcMiniHolder.BackgroundTransparency = 1
+rcMiniHolder.Visible = false
+rcMiniHolder.Parent = screenGui
+
+local rcOverlay = Instance.new("Frame")
+rcOverlay.Size = UDim2.new(1, 0, 1, 0)
+rcOverlay.BackgroundTransparency = 1
+rcOverlay.Visible = false
+rcOverlay.Parent = screenGui
+
+local leftPad = Instance.new("Frame")
+leftPad.Size = UDim2.new(0, 42, 0, 90)
+leftPad.Position = UDim2.new(0, 52, 0.58, -75)
+leftPad.BackgroundTransparency = 1
+leftPad.Parent = rcOverlay
+
+local BTN_W = 40
+local BTN_H = 36
+local GAP_5PX = 5
+local ROW1_Y = 0
+local ROW2_Y = BTN_H + GAP_5PX
+local ROW3_Y = (BTN_H + GAP_5PX) * 2
+local CENTER_X = BTN_W + GAP_5PX
+local LEFT_X = 0
+local RIGHT_X = (BTN_W + GAP_5PX) * 2
+local PAD_W = (BTN_W * 3) + (GAP_5PX * 2)
+local PAD_H = (BTN_H * 3) + (GAP_5PX * 2)
+
+local rightPad = Instance.new("Frame")
+rightPad.Size = UDim2.new(0, PAD_W, 0, PAD_H)
+rightPad.Position = UDim2.new(1, -225, 0.56, -93)
+rightPad.BackgroundTransparency = 1
+rightPad.Parent = rcOverlay
+
+local function syncWeldButtonUI()
+	weldToggleBtn.BackgroundColor3 = GRAY_BTN_COLOR
+	if isWeldedState then
+		weldToggleBtn.Text = "Unweld"
+	else
+		weldToggleBtn.Text = "Weld"
+	end
+end
+
+local function syncCollapseButtonUI()
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	if not hasPlate then
+		isCollapsed = false
+	end
+	collapseBtn.Text = isCollapsed and "+" or "-"
+	local showBtn = hasPlate or (collapseBtnProgress > 0.005)
+	collapseBtn.Visible = showBtn
+	collapseBtn.Active = hasPlate and (collapseBtnProgress > 0.6) and (not isRcMode) and (mainPanelVisibleProgress > 0.6)
+	local easedC = 1 - ((1 - collapseBtnProgress) * (1 - collapseBtnProgress) * (1 - collapseBtnProgress))
+	local shrinkOffset = math.floor(24 * easedC + 0.5)
+	dragBar.Size = UDim2.new(1, -shrinkOffset, 0, 20)
+	collapseBtnScale.Scale = 0.72 + 0.28 * easedC
+	collapseBtn.Position = UDim2.new(1, -22 + math.floor((1 - easedC) * 14 + 0.5), 0, 1)
+	local fadeMult = mainPanelVisibleProgress
+	collapseBtn.BackgroundTransparency = 1 - (easedC * fadeMult)
+	collapseBtn.TextTransparency = 1 - (easedC * fadeMult)
+end
+
+local function updatePanelLayout()
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	syncCollapseButtonUI()
+	local targetContentH = (hasPlate and isCollapsed) and 24 or (hasPlate and 114 or 24)
+	local targetPanelH = 20 + targetContentH
+	if math.abs(currentPanelHeight - targetPanelH) < 0.05 then
+		currentPanelHeight = targetPanelH
+	end
+	if math.abs(currentContentHeight - targetContentH) < 0.05 then
+		currentContentHeight = targetContentH
+	end
+	panel.Size = UDim2.new(0, 146, 0, math.floor(currentPanelHeight + 0.5))
+	panelContent.Size = UDim2.new(1, 0, 0, math.floor(currentContentHeight + 0.5))
+	panelContent.Visible = currentContentHeight > 0.2
+	local fadeMult = mainPanelVisibleProgress
+	if hasPlate and isCollapsed then
+		plateBtn.Visible = false
+		plateBtn.Active = false
+		plateBtn.TextTransparency = 1
+		plateBtn.BackgroundTransparency = 1
+		rcToggleBtn.Visible = true
+		rcToggleBtn.Position = UDim2.new(0, 5, 0, 2)
+		rcToggleBtn.Active = (not isRcMode) and (fadeMult > 0.6)
+		rcToggleBtn.TextTransparency = 1 - fadeMult
+		rcToggleBtn.BackgroundTransparency = 1 - (0.85 * fadeMult)
+		for _, btn in ipairs({weldToggleBtn, facePlateBtn, deletePlateBtn}) do
+			btn.Visible = false
+			btn.Active = false
+		end
+	else
+		plateBtn.Visible = true
+		plateBtn.Position = UDim2.new(0, 5, 0, 2)
+		plateBtn.Active = (not isRcMode) and (fadeMult > 0.6)
+		plateBtn.TextTransparency = 1 - fadeMult
+		plateBtn.BackgroundTransparency = 1 - fadeMult
+		for idx, btn in ipairs(plateExtraButtons) do
+			local prog = plateExtraProgress[idx] or 0
+			local baseY = 24 + (idx - 1) * 22
+			local slideOffsetY = (1 - prog) * -18
+			btn.Position = UDim2.new(0, 5, 0, math.floor(baseY + slideOffsetY + 0.5))
+			btn.Visible = hasPlate or (prog > 0.01)
+			local isInteractive = hasPlate and (prog > 0.6) and (not isRcMode)
+			btn.Active = isInteractive
+			btn.TextTransparency = 1 - (prog * fadeMult)
+			btn.BackgroundTransparency = 1 - (prog * 0.85 * fadeMult)
+		end
+	end
+end
+
+local function applyMainPanelFade(visProg)
+	local p = math.clamp(visProg, 0, 1)
+	panelScale.Scale = 0.88 + 0.12 * p
+	panel.BackgroundTransparency = 1 - p * 0.88
+	dragBar.BackgroundTransparency = 1 - p * 0.65
+	dragBar.TextTransparency = 1 - p
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	local easedC = 1 - ((1 - collapseBtnProgress) * (1 - collapseBtnProgress) * (1 - collapseBtnProgress))
+	collapseBtn.Visible = hasPlate or (collapseBtnProgress > 0.005)
+	collapseBtn.BackgroundTransparency = 1 - (easedC * p)
+	collapseBtn.TextTransparency = 1 - (easedC * p)
+	if hasPlate and isCollapsed then
+		plateBtn.Visible = false
+		plateBtn.Active = false
+		plateBtn.BackgroundTransparency = 1
+		plateBtn.TextTransparency = 1
+		rcToggleBtn.TextTransparency = 1 - p
+		rcToggleBtn.BackgroundTransparency = 1 - (0.85 * p)
+	else
+		plateBtn.BackgroundTransparency = 1 - p
+		plateBtn.TextTransparency = 1 - p
+		for idx, btn in ipairs(plateExtraButtons) do
+			local prog = plateExtraProgress[idx] or 0
+			btn.TextTransparency = 1 - (prog * p)
+			btn.BackgroundTransparency = 1 - (prog * 0.85 * p)
+		end
+	end
+end
+
+local rcMiniTurnBox = Instance.new("TextBox")
+rcMiniTurnBox.Size = UDim2.new(0, 48, 0, 22)
+rcMiniTurnBox.Position = UDim2.new(0, 0, 0, 0)
+rcMiniTurnBox.Text = tostring(turnSpeed)
+rcMiniTurnBox.TextSize = 9
+rcMiniTurnBox.Font = Enum.Font.GothamBold
+rcMiniTurnBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniTurnBox.BackgroundColor3 = GRAY_BTN_COLOR
+rcMiniTurnBox.BackgroundTransparency = 0.15
+rcMiniTurnBox.BorderSizePixel = 0
+rcMiniTurnBox.ClearTextOnFocus = false
+rcMiniTurnBox.Parent = rcMiniHolder
+Instance.new("UICorner", rcMiniTurnBox).CornerRadius = UDim.new(0, 5)
+
+local rcMiniTurnLabel = Instance.new("TextLabel")
+rcMiniTurnLabel.Size = UDim2.new(0, 48, 0, 14)
+rcMiniTurnLabel.Position = UDim2.new(0, 0, 0, 24)
+rcMiniTurnLabel.Text = "spin/s"
+rcMiniTurnLabel.TextSize = 9
+rcMiniTurnLabel.Font = Enum.Font.GothamBold
+rcMiniTurnLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniTurnLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+rcMiniTurnLabel.BackgroundTransparency = 0.45
+rcMiniTurnLabel.BorderSizePixel = 0
+rcMiniTurnLabel.Parent = rcMiniHolder
+Instance.new("UICorner", rcMiniTurnLabel).CornerRadius = UDim.new(0, 4)
+
+local rcMiniRollClip = Instance.new("Frame")
+rcMiniRollClip.Size = UDim2.new(0, 48, 0, 0)
+rcMiniRollClip.Position = UDim2.new(0, 0, 0, 40)
+rcMiniRollClip.BackgroundTransparency = 1
+rcMiniRollClip.ClipsDescendants = true
+rcMiniRollClip.Visible = false
+rcMiniRollClip.Parent = rcMiniHolder
+
+local rcMiniRollBox = Instance.new("TextBox")
+rcMiniRollBox.Size = UDim2.new(0, 48, 0, 22)
+rcMiniRollBox.Position = UDim2.new(0, 0, 0, 2)
+rcMiniRollBox.Text = tostring(rollStrengthPercent)
+rcMiniRollBox.TextSize = 9
+rcMiniRollBox.Font = Enum.Font.GothamBold
+rcMiniRollBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniRollBox.BackgroundColor3 = GRAY_BTN_COLOR
+rcMiniRollBox.BackgroundTransparency = 0.15
+rcMiniRollBox.BorderSizePixel = 0
+rcMiniRollBox.ClearTextOnFocus = false
+rcMiniRollBox.Parent = rcMiniRollClip
+Instance.new("UICorner", rcMiniRollBox).CornerRadius = UDim.new(0, 5)
+
+local rcMiniRollLabel = Instance.new("TextLabel")
+rcMiniRollLabel.Size = UDim2.new(0, 48, 0, 14)
+rcMiniRollLabel.Position = UDim2.new(0, 0, 0, 26)
+rcMiniRollLabel.Text = "rolling/%"
+rcMiniRollLabel.TextSize = 9
+rcMiniRollLabel.Font = Enum.Font.GothamBold
+rcMiniRollLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniRollLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+rcMiniRollLabel.BackgroundTransparency = 0.45
+rcMiniRollLabel.BorderSizePixel = 0
+rcMiniRollLabel.Parent = rcMiniRollClip
+Instance.new("UICorner", rcMiniRollLabel).CornerRadius = UDim.new(0, 4)
+
+local rcMiniBtn = Instance.new("TextButton")
+rcMiniBtn.Size = UDim2.new(0, 100, 0, 22)
+rcMiniBtn.Position = UDim2.new(0, 52, 0, 0)
+rcMiniBtn.Text = "RC: ON"
+rcMiniBtn.TextSize = 10
+rcMiniBtn.Font = Enum.Font.GothamBold
+rcMiniBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniBtn.BackgroundColor3 = GRAY_BTN_ACTIVE_COLOR
+rcMiniBtn.BorderSizePixel = 0
+rcMiniBtn.Parent = rcMiniHolder
+Instance.new("UICorner", rcMiniBtn).CornerRadius = UDim.new(0, 6)
+
+local rcMiniSpeedBox = Instance.new("TextBox")
+rcMiniSpeedBox.Size = UDim2.new(0, 48, 0, 22)
+rcMiniSpeedBox.Position = UDim2.new(0, 156, 0, 0)
+rcMiniSpeedBox.Text = tostring(moveSpeed)
+rcMiniSpeedBox.TextSize = 9
+rcMiniSpeedBox.Font = Enum.Font.GothamBold
+rcMiniSpeedBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniSpeedBox.BackgroundColor3 = GRAY_BTN_COLOR
+rcMiniSpeedBox.BackgroundTransparency = 0.15
+rcMiniSpeedBox.BorderSizePixel = 0
+rcMiniSpeedBox.ClearTextOnFocus = false
+rcMiniSpeedBox.Parent = rcMiniHolder
+Instance.new("UICorner", rcMiniSpeedBox).CornerRadius = UDim.new(0, 5)
+
+local rcMiniSpeedLabel = Instance.new("TextLabel")
+rcMiniSpeedLabel.Size = UDim2.new(0, 48, 0, 14)
+rcMiniSpeedLabel.Position = UDim2.new(0, 156, 0, 24)
+rcMiniSpeedLabel.Text = "speed/s"
+rcMiniSpeedLabel.TextSize = 9
+rcMiniSpeedLabel.Font = Enum.Font.GothamBold
+rcMiniSpeedLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniSpeedLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+rcMiniSpeedLabel.BackgroundTransparency = 0.45
+rcMiniSpeedLabel.BorderSizePixel = 0
+rcMiniSpeedLabel.Parent = rcMiniHolder
+Instance.new("UICorner", rcMiniSpeedLabel).CornerRadius = UDim.new(0, 4)
+
+local rcMiniPitchClip = Instance.new("Frame")
+rcMiniPitchClip.Size = UDim2.new(0, 48, 0, 0)
+rcMiniPitchClip.Position = UDim2.new(0, 156, 0, 40)
+rcMiniPitchClip.BackgroundTransparency = 1
+rcMiniPitchClip.ClipsDescendants = true
+rcMiniPitchClip.Visible = false
+rcMiniPitchClip.Parent = rcMiniHolder
+
+local rcMiniPitchBox = Instance.new("TextBox")
+rcMiniPitchBox.Size = UDim2.new(0, 48, 0, 22)
+rcMiniPitchBox.Position = UDim2.new(0, 0, 0, 2)
+rcMiniPitchBox.Text = tostring(pitchStrengthPercent)
+rcMiniPitchBox.TextSize = 9
+rcMiniPitchBox.Font = Enum.Font.GothamBold
+rcMiniPitchBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniPitchBox.BackgroundColor3 = GRAY_BTN_COLOR
+rcMiniPitchBox.BackgroundTransparency = 0.15
+rcMiniPitchBox.BorderSizePixel = 0
+rcMiniPitchBox.ClearTextOnFocus = false
+rcMiniPitchBox.Parent = rcMiniPitchClip
+Instance.new("UICorner", rcMiniPitchBox).CornerRadius = UDim.new(0, 5)
+
+local rcMiniPitchLabel = Instance.new("TextLabel")
+rcMiniPitchLabel.Size = UDim2.new(0, 48, 0, 14)
+rcMiniPitchLabel.Position = UDim2.new(0, 0, 0, 26)
+rcMiniPitchLabel.Text = "pitch/%"
+rcMiniPitchLabel.TextSize = 9
+rcMiniPitchLabel.Font = Enum.Font.GothamBold
+rcMiniPitchLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniPitchLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+rcMiniPitchLabel.BackgroundTransparency = 0.45
+rcMiniPitchLabel.BorderSizePixel = 0
+rcMiniPitchLabel.Parent = rcMiniPitchClip
+Instance.new("UICorner", rcMiniPitchLabel).CornerRadius = UDim.new(0, 4)
+
+local rcMiniVertBox = Instance.new("TextBox")
+rcMiniVertBox.Size = UDim2.new(0, 100, 0, 22)
+rcMiniVertBox.Position = UDim2.new(0, 52, 0, 26)
+rcMiniVertBox.Text = tostring(verticalSpeed)
+rcMiniVertBox.TextSize = 9
+rcMiniVertBox.Font = Enum.Font.GothamBold
+rcMiniVertBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniVertBox.BackgroundColor3 = GRAY_BTN_COLOR
+rcMiniVertBox.BackgroundTransparency = 0.15
+rcMiniVertBox.BorderSizePixel = 0
+rcMiniVertBox.ClearTextOnFocus = false
+rcMiniVertBox.Parent = rcMiniHolder
+Instance.new("UICorner", rcMiniVertBox).CornerRadius = UDim.new(0, 5)
+
+local rcMiniVertLabel = Instance.new("TextLabel")
+rcMiniVertLabel.Size = UDim2.new(0, 100, 0, 14)
+rcMiniVertLabel.Position = UDim2.new(0, 52, 0, 50)
+rcMiniVertLabel.Text = "Vz/s"
+rcMiniVertLabel.TextSize = 9
+rcMiniVertLabel.Font = Enum.Font.GothamBold
+rcMiniVertLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniVertLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+rcMiniVertLabel.BackgroundTransparency = 0.45
+rcMiniVertLabel.BorderSizePixel = 0
+rcMiniVertLabel.Parent = rcMiniHolder
+Instance.new("UICorner", rcMiniVertLabel).CornerRadius = UDim.new(0, 4)
+
+local function updateTiltControlsSmooth(dt)
+	local safeDt = math.max(dt or 0, 0)
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	local targetP = (hasPlate and rollingEnabled) and 1 or 0
+	if safeDt <= 0 then
+		tiltControlsProgress = targetP
+	else
+		local rate = (targetP > tiltControlsProgress) and 8.5 or 11.0
+		local alpha = 1 - math.exp(-rate * safeDt)
+		tiltControlsProgress = tiltControlsProgress + (targetP - tiltControlsProgress) * alpha
+		if math.abs(tiltControlsProgress - targetP) < 0.002 then
+			tiltControlsProgress = targetP
+		end
+	end
+	local showControls = (hasPlate and rollingEnabled) or (tiltControlsProgress > 0.005)
+	local p = math.clamp(tiltControlsProgress, 0, 1)
+	local easedP = 1 - ((1 - p) * (1 - p) * (1 - p))
+	local clipH = math.floor(42 * easedP + 0.5)
+	local slideY = (1 - easedP) * -28
+	rcMiniRollClip.Visible = showControls
+	rcMiniRollClip.Size = UDim2.new(0, 48, 0, clipH)
+	rcMiniRollBox.Active = hasPlate and rollingEnabled and (p > 0.6)
+	rcMiniRollBox.Position = UDim2.new(0, 0, 0, math.floor(2 + slideY + 0.5))
+	rcMiniRollBox.BackgroundTransparency = 1 - (easedP * 0.85)
+	rcMiniRollBox.TextTransparency = 1 - easedP
+	rcMiniRollLabel.Position = UDim2.new(0, 0, 0, math.floor(26 + slideY + 0.5))
+	rcMiniRollLabel.BackgroundTransparency = 1 - (easedP * 0.55)
+	rcMiniRollLabel.TextTransparency = 1 - easedP
+	rcMiniPitchClip.Visible = showControls
+	rcMiniPitchClip.Size = UDim2.new(0, 48, 0, clipH)
+	rcMiniPitchBox.Active = hasPlate and rollingEnabled and (p > 0.6)
+	rcMiniPitchBox.Position = UDim2.new(0, 0, 0, math.floor(2 + slideY + 0.5))
+	rcMiniPitchBox.BackgroundTransparency = 1 - (easedP * 0.85)
+	rcMiniPitchBox.TextTransparency = 1 - easedP
+	rcMiniPitchLabel.Position = UDim2.new(0, 0, 0, math.floor(26 + slideY + 0.5))
+	rcMiniPitchLabel.BackgroundTransparency = 1 - (easedP * 0.55)
+	rcMiniPitchLabel.TextTransparency = 1 - easedP
+end
+
+local function stepGuiAnimations(dt)
+	local safeDt = math.max(dt or 0, 0)
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	local collapseTarget = hasPlate and 1 or 0
+	if safeDt <= 0 then
+		collapseBtnProgress = collapseTarget
+	else
+		local cRate = (collapseTarget > collapseBtnProgress) and 11.0 or 13.0
+		local cAlpha = 1 - math.exp(-cRate * safeDt)
+		collapseBtnProgress = collapseBtnProgress + (collapseTarget - collapseBtnProgress) * cAlpha
+		if math.abs(collapseBtnProgress - collapseTarget) < 0.002 then
+			collapseBtnProgress = collapseTarget
+		end
+	end
+	local mainTarget = isRcMode and 0 or 1
+	local mainRate = (mainTarget > mainPanelVisibleProgress) and 13.0 or 15.0
+	local mainAlpha = 1 - math.exp(-mainRate * safeDt)
+	mainPanelVisibleProgress = mainPanelVisibleProgress + (mainTarget - mainPanelVisibleProgress) * mainAlpha
+	if math.abs(mainPanelVisibleProgress - mainTarget) < 0.002 then
+		mainPanelVisibleProgress = mainTarget
+	end
+	local showMainPanel = (not isRcMode) or (mainPanelVisibleProgress > 0.005)
+	panel.Visible = showMainPanel
+	panel.Position = panelBasePos
+	applyMainPanelFade(mainPanelVisibleProgress)
+	collapseBtn.Active = hasPlate and (collapseBtnProgress > 0.6) and showMainPanel and (mainPanelVisibleProgress > 0.6)
+	local targetContentH = (hasPlate and isCollapsed) and 24 or (hasPlate and 114 or 24)
+	local targetPanelH = 20 + targetContentH
+	local panelAlpha = 1 - math.exp(-12.0 * safeDt)
+	currentPanelHeight = currentPanelHeight + (targetPanelH - currentPanelHeight) * panelAlpha
+	currentContentHeight = currentContentHeight + (targetContentH - currentContentHeight) * panelAlpha
+	for idx = 1, #plateExtraButtons do
+		local targetP = (hasPlate and not isCollapsed) and 1 or 0
+		local staggerDelay = (idx - 1) * 0.045
+		local rate = (targetP > (plateExtraProgress[idx] or 0)) and 13.0 or 15.0
+		local alpha = 1 - math.exp(-rate * math.max(safeDt - staggerDelay * 0.15, safeDt * 0.65))
+		local nextP = (plateExtraProgress[idx] or 0) + (targetP - (plateExtraProgress[idx] or 0)) * alpha
+		if math.abs(nextP - targetP) < 0.003 then
+			nextP = targetP
+		end
+		plateExtraProgress[idx] = nextP
+	end
+	updatePanelLayout()
+	updateTiltControlsSmooth(safeDt)
+	local rcTarget = isRcMode and 1 or 0
+	local rcRate = (rcTarget > rcAnimProgress) and 11.5 or 13.5
+	local rcAlpha = 1 - math.exp(-rcRate * safeDt)
+	rcAnimProgress = rcAnimProgress + (rcTarget - rcAnimProgress) * rcAlpha
+	if math.abs(rcAnimProgress - rcTarget) < 0.002 then
+		rcAnimProgress = rcTarget
+	end
+	local showRcWidgets = isRcMode or (rcAnimProgress > 0.005)
+	rcMiniHolder.Visible = showRcWidgets
+	rcOverlay.Visible = showRcWidgets
+	local topSlideY = (1 - rcAnimProgress) * -96
+	rcMiniHolder.Position = UDim2.new(0.5, -102, 0, math.floor(14 + topSlideY + 0.5))
+	local leftSlideX = (1 - rcAnimProgress) * -140
+	leftPad.Position = UDim2.new(0, math.floor(52 + leftSlideX + 0.5), 0.58, -75)
+	local rightSlideX = (1 - rcAnimProgress) * 290
+	rightPad.Position = UDim2.new(1, math.floor(-225 + rightSlideX + 0.5), 0.56, -93)
+end
+
+collapseBtn.Activated:Connect(function()
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	if not hasPlate then
+		isCollapsed = false
+		syncCollapseButtonUI()
+		return
+	end
+	isCollapsed = not isCollapsed
+	syncCollapseButtonUI()
+	stepGuiAnimations(0)
+end)
+
+-- ================= 角度計（ロール[-180°..+180°] / ピッチ[-180°..+180°]） =================
+local arcRadius = 34
+local arcHalfSpanX = 46
+local pitchStepDeg = 10
+local numPitchSteps = math.floor(MAX_PITCH_DEG / pitchStepDeg) -- 18 steps (-180..+180)
+local pitchTickStepPx = 2.5
+local pitchWidthBoostPx = 4
+local pitchMaxTickWidth = 18 + pitchWidthBoostPx
+local pitchLabelW = 28
+local pitchLabelGap = 4
+local SIDE_GAP_PX = 8
+local LEFT_READOUT_W = 54
+local LEFT_READOUT_GAP = 6
+local GAUGE_W = 290
+local GAUGE_H = 148
+local GAUGE_VISIBLE_Y = 86
+local GAUGE_HIDDEN_Y = -GAUGE_H - 12
+local gaugeSlideProgress = 0
+
+local angleClockHolder = Instance.new("Frame")
+angleClockHolder.Size = UDim2.new(0, GAUGE_W, 0, GAUGE_H)
+angleClockHolder.Position = UDim2.new(0.5, -math.floor(GAUGE_W / 2), 0, GAUGE_HIDDEN_Y)
+angleClockHolder.BackgroundTransparency = 1
+angleClockHolder.BorderSizePixel = 0
+angleClockHolder.Visible = false
+angleClockHolder.Parent = screenGui
+
+local arcOriginX = math.floor(GAUGE_W * 0.5)
+local pitchAxisX = arcOriginX + arcHalfSpanX + SIDE_GAP_PX + math.floor(pitchMaxTickWidth * 0.5)
+local leftReadoutRightX = arcOriginX - arcHalfSpanX - LEFT_READOUT_GAP
+local arcOriginY = 74
+local pitchScaleCenterY = arcOriginY
+
+local NEUTRAL_TICK_COLOR = Color3.fromRGB(205, 212, 224)
+local ZERO_ACCENT_COLOR = Color3.fromRGB(120, 235, 165)
+local MAX_ACCENT_COLOR = Color3.fromRGB(255, 125, 115)
+
+local function getRollPointColor(deg)
+	if deg == 0 then
+		return ZERO_ACCENT_COLOR
+	elseif math.abs(deg) == MAX_ROLL_DEG then
+		return MAX_ACCENT_COLOR
+	end
+	return NEUTRAL_TICK_COLOR
+end
+
+local function getPitchPointColor(deg)
+	if deg == 0 then
+		return ZERO_ACCENT_COLOR
+	elseif math.abs(deg) == MAX_PITCH_DEG then
+		return MAX_ACCENT_COLOR
+	end
+	return NEUTRAL_TICK_COLOR
+end
+
+local function getRollArcPoint(degFromTop, radius)
+	local rad = math.rad(degFromTop)
+	local x = arcOriginX + math.sin(rad) * radius
+	local y = arcOriginY - math.cos(rad) * radius
+	return x, y
+end
+
+-- 円弧（-180°〜+180°）
+do
+	local arcStepDeg = 4
+	for deg = -MAX_ROLL_DEG, MAX_ROLL_DEG - arcStepDeg, arcStepDeg do
+		local x1, y1 = getRollArcPoint(deg, arcRadius)
+		local x2, y2 = getRollArcPoint(deg + arcStepDeg, arcRadius)
+		local dx = x2 - x1
+		local dy = y2 - y1
+		local segLen = math.max(1, math.floor(math.sqrt(dx * dx + dy * dy) + 1.2))
+		local midX = (x1 + x2) * 0.5
+		local midY = (y1 + y2) * 0.5
+		local segAngleDeg = math.deg(math.atan2(dy, dx))
+		local arcSeg = Instance.new("Frame")
+		arcSeg.Size = UDim2.new(0, segLen, 0, 2)
+		arcSeg.Position = UDim2.new(0, midX, 0, midY)
+		arcSeg.AnchorPoint = Vector2.new(0.5, 0.5)
+		arcSeg.Rotation = segAngleDeg
+		arcSeg.BackgroundColor3 = NEUTRAL_TICK_COLOR
+		arcSeg.BackgroundTransparency = 0.2
+		arcSeg.BorderSizePixel = 0
+		arcSeg.ZIndex = 1
+		arcSeg.Parent = angleClockHolder
+	end
+end
+
+-- ロール目盛り（-180°〜+180°）
+for deg = -MAX_ROLL_DEG, MAX_ROLL_DEG, 30 do
+	local isMaxLimit = (math.abs(deg) == MAX_ROLL_DEG)
+	local isZero = (deg == 0)
+	local isColored = isZero or isMaxLimit
+	local tickLen = isColored and 7 or 5
+	local tickThick = isColored and 2 or 1
+	local innerR = arcRadius - tickLen
+	local midR = (innerR + arcRadius) * 0.5
+	local tx, ty = getRollArcPoint(deg, midR)
+	local tick = Instance.new("Frame")
+	tick.Size = UDim2.new(0, tickThick, 0, tickLen)
+	tick.Position = UDim2.new(0, tx, 0, ty)
+	tick.AnchorPoint = Vector2.new(0.5, 0.5)
+	tick.Rotation = deg
+	tick.BackgroundColor3 = getRollPointColor(deg)
+	tick.BackgroundTransparency = isColored and 0.05 or 0.25
+	tick.BorderSizePixel = 0
+	tick.ZIndex = 3
+	tick.Parent = angleClockHolder
+	if isZero or isMaxLimit or (math.abs(deg) % 60 == 0) then
+		local lx, ly = getRollArcPoint(deg, arcRadius + 9)
+		local rollNumLabel = Instance.new("TextLabel")
+		rollNumLabel.Size = UDim2.new(0, 26, 0, 10)
+		rollNumLabel.Position = UDim2.new(0, lx, 0, ly)
+		rollNumLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+		rollNumLabel.BackgroundTransparency = 1
+		rollNumLabel.Text = isZero and "0°" or string.format("%d°", math.abs(deg))
+		rollNumLabel.TextSize = 7
+		rollNumLabel.Font = Enum.Font.GothamBold
+		rollNumLabel.TextColor3 = getRollPointColor(deg)
+		rollNumLabel.ZIndex = 4
+		rollNumLabel.Parent = angleClockHolder
+	end
+end
+
+-- ロール針
+local rollNeedleLen = arcRadius + 2
+local rollNeedlePivot = Instance.new("Frame")
+rollNeedlePivot.Size = UDim2.new(0, 2, 0, 2)
+rollNeedlePivot.Position = UDim2.new(0, arcOriginX, 0, arcOriginY)
+rollNeedlePivot.AnchorPoint = Vector2.new(0.5, 0.5)
+rollNeedlePivot.BackgroundTransparency = 1
+rollNeedlePivot.ZIndex = 5
+rollNeedlePivot.Parent = angleClockHolder
+
+local rollNeedle = Instance.new("Frame")
+rollNeedle.Size = UDim2.new(0, 2, 0, rollNeedleLen)
+rollNeedle.Position = UDim2.new(0.5, 0, 0.5, 0)
+rollNeedle.AnchorPoint = Vector2.new(0.5, 1)
+rollNeedle.BackgroundColor3 = Color3.fromRGB(120, 215, 255)
+rollNeedle.BorderSizePixel = 0
+rollNeedle.ZIndex = 5
+rollNeedle.Parent = rollNeedlePivot
+
+local rollPivotDot = Instance.new("Frame")
+rollPivotDot.Size = UDim2.new(0, 6, 0, 6)
+rollPivotDot.Position = UDim2.new(0, arcOriginX, 0, arcOriginY)
+rollPivotDot.AnchorPoint = Vector2.new(0.5, 0.5)
+rollPivotDot.BackgroundColor3 = Color3.fromRGB(240, 245, 255)
+rollPivotDot.BorderSizePixel = 0
+rollPivotDot.ZIndex = 6
+rollPivotDot.Parent = angleClockHolder
+Instance.new("UICorner", rollPivotDot).CornerRadius = UDim.new(1, 0)
+
+-- ピッチ目盛り（-180°〜+180°）
+local function getPitchScaleY(deg)
+	local clampedDeg = math.clamp(deg, -MAX_PITCH_DEG, MAX_PITCH_DEG)
+	return pitchScaleCenterY - (clampedDeg / pitchStepDeg) * pitchTickStepPx
+end
+
+for idx = -numPitchSteps, numPitchSteps do
+	local pDeg = idx * pitchStepDeg
+	local ty = getPitchScaleY(pDeg)
+	local isZero = (pDeg == 0)
+	local isMaxLimit = (math.abs(pDeg) == MAX_PITCH_DEG)
+	local isColored = isZero or isMaxLimit
+	local isMajor = (math.abs(pDeg) % 30 == 0)
+	local isShownNumber = (pDeg == 0) or (math.abs(pDeg) == 90) or (math.abs(pDeg) == 180)
+	local tickWidth = math.max(1, math.floor(((isMajor and 14 or 9) + pitchWidthBoostPx) + 0.5))
+	local tickHeight = isColored and 2 or 1
+	local pTick = Instance.new("Frame")
+	pTick.Size = UDim2.new(0, tickWidth, 0, tickHeight)
+	pTick.Position = UDim2.new(0, pitchAxisX, 0, ty)
+	pTick.AnchorPoint = Vector2.new(0.5, 0.5)
+	pTick.BackgroundColor3 = getPitchPointColor(pDeg)
+	pTick.BackgroundTransparency = isColored and 0.05 or 0.3
+	pTick.BorderSizePixel = 0
+	pTick.ZIndex = isColored and 3 or 2
+	pTick.Parent = angleClockHolder
+	if isShownNumber then
+		local pColor = getPitchPointColor(pDeg)
+		local pLabel = Instance.new("TextLabel")
+		pLabel.Size = UDim2.new(0, pitchLabelW, 0, 10)
+		pLabel.Position = UDim2.new(0, pitchAxisX + math.ceil(tickWidth * 0.5) + pitchLabelGap, 0, ty)
+		pLabel.AnchorPoint = Vector2.new(0, 0.5)
+		pLabel.BackgroundTransparency = 1
+		pLabel.Text = isZero and "0°" or string.format("%d°", math.abs(pDeg))
+		pLabel.TextSize = 7
+		pLabel.Font = Enum.Font.GothamBold
+		pLabel.TextColor3 = pColor
+		pLabel.TextXAlignment = Enum.TextXAlignment.Left
+		pLabel.ZIndex = 4
+		pLabel.Parent = angleClockHolder
+	end
+end
+
+local pitchHorizonBar = Instance.new("Frame")
+pitchHorizonBar.Size = UDim2.new(0, math.floor((22 + pitchWidthBoostPx) + 0.5), 0, 2)
+pitchHorizonBar.Position = UDim2.new(0, pitchAxisX, 0, pitchScaleCenterY)
+pitchHorizonBar.AnchorPoint = Vector2.new(0.5, 0.5)
+pitchHorizonBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+pitchHorizonBar.BorderSizePixel = 0
+pitchHorizonBar.ZIndex = 5
+pitchHorizonBar.Parent = angleClockHolder
+
+local leftStackStartY = math.max(arcOriginY - arcRadius - 6, 4)
+local bnkReadout = Instance.new("TextLabel")
+bnkReadout.Size = UDim2.new(0, LEFT_READOUT_W, 0, 11)
+bnkReadout.Position = UDim2.new(0, leftReadoutRightX, 0, leftStackStartY)
+bnkReadout.AnchorPoint = Vector2.new(1, 0)
+bnkReadout.BackgroundTransparency = 1
+bnkReadout.Text = "BNK 0°"
+bnkReadout.TextSize = 8
+bnkReadout.Font = Enum.Font.GothamBold
+bnkReadout.TextColor3 = Color3.fromRGB(245, 245, 250)
+bnkReadout.TextXAlignment = Enum.TextXAlignment.Right
+bnkReadout.ZIndex = 6
+bnkReadout.Parent = angleClockHolder
+
+local ptcReadout = Instance.new("TextLabel")
+ptcReadout.Size = UDim2.new(0, LEFT_READOUT_W, 0, 11)
+ptcReadout.Position = UDim2.new(0, leftReadoutRightX, 0, leftStackStartY + 11)
+ptcReadout.AnchorPoint = Vector2.new(1, 0)
+ptcReadout.BackgroundTransparency = 1
+ptcReadout.Text = "PTC 0°"
+ptcReadout.TextSize = 8
+ptcReadout.Font = Enum.Font.GothamBold
+ptcReadout.TextColor3 = Color3.fromRGB(245, 245, 250)
+ptcReadout.TextXAlignment = Enum.TextXAlignment.Right
+ptcReadout.ZIndex = 6
+ptcReadout.Parent = angleClockHolder
+
+local rollAltReadout = Instance.new("TextLabel")
+rollAltReadout.Size = UDim2.new(0, LEFT_READOUT_W, 0, 11)
+rollAltReadout.Position = UDim2.new(0, leftReadoutRightX, 0, leftStackStartY + 22)
+rollAltReadout.AnchorPoint = Vector2.new(1, 0)
+rollAltReadout.BackgroundTransparency = 1
+rollAltReadout.Text = "ALT 0.0"
+rollAltReadout.TextSize = 8
+rollAltReadout.Font = Enum.Font.GothamBold
+rollAltReadout.TextColor3 = Color3.fromRGB(210, 235, 255)
+rollAltReadout.TextXAlignment = Enum.TextXAlignment.Right
+rollAltReadout.ZIndex = 6
+rollAltReadout.Parent = angleClockHolder
+
+local function stepAngleClockVisibility(dt)
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	local shouldShow = hasPlate and isRcMode and rollingEnabled
+	local targetProgress = shouldShow and 1 or 0
+	local slideAlpha = 1 - math.exp(-9.0 * math.max(dt, 0))
+	gaugeSlideProgress = gaugeSlideProgress + (targetProgress - gaugeSlideProgress) * slideAlpha
+	if math.abs(gaugeSlideProgress - targetProgress) < 0.002 then
+		gaugeSlideProgress = targetProgress
+	end
+	local curY = GAUGE_HIDDEN_Y + (GAUGE_VISIBLE_Y - GAUGE_HIDDEN_Y) * gaugeSlideProgress
+	angleClockHolder.Position = UDim2.new(0.5, -math.floor(GAUGE_W / 2), 0, math.floor(curY + 0.5))
+	angleClockHolder.Visible = shouldShow or (gaugeSlideProgress > 0.01)
+end
+
+local function updateAngleClock(rollDeg, pitchDeg, altDist, dt)
+	stepAngleClockVisibility(dt or 0)
+	if not angleClockHolder.Visible then
+		return
+	end
+	local r = math.clamp(rollDeg or 0, -MAX_ROLL_DEG, MAX_ROLL_DEG)
+	local p = math.clamp(pitchDeg or 0, -MAX_PITCH_DEG, MAX_PITCH_DEG)
+	local displayRollDeg = math.clamp(-r, -MAX_ROLL_DEG, MAX_ROLL_DEG)
+	rollNeedlePivot.Position = UDim2.new(0, arcOriginX, 0, arcOriginY)
+	rollNeedlePivot.Rotation = displayRollDeg
+	local pitchY = getPitchScaleY(p)
+	pitchHorizonBar.Position = UDim2.new(0, pitchAxisX, 0, pitchY)
+	pitchHorizonBar.Rotation = 0
+	bnkReadout.Text = string.format("BNK %+.0f°", r)
+	ptcReadout.Text = string.format("PTC %+.0f°", p)
+	rollAltReadout.Text = altDist and string.format("ALT %.1f", altDist) or "ALT ---"
+end
+
+-- パネルドラッグ
+local dragging = false
+local dragInputObj = nil
+local dragStartScreen = Vector2.zero
+local dragStartOffset = Vector2.new(panelBasePos.X.Offset, panelBasePos.Y.Offset)
+
+local function finishDrag(input)
+	if input and dragInputObj and input ~= dragInputObj then
+		return
+	end
+	dragging = false
+	dragInputObj = nil
+end
+
+local function isDragInput(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+dragBar.InputBegan:Connect(function(input)
+	if dragging or dragInputObj then
+		return
+	end
+	if isDragInput(input) then
+		dragging = true
+		dragInputObj = input
+		dragStartScreen = Vector2.new(input.Position.X, input.Position.Y)
+		dragStartOffset = Vector2.new(panelBasePos.X.Offset, panelBasePos.Y.Offset)
+	end
+end)
+
+dragBar.InputEnded:Connect(function(input)
+	if input == dragInputObj then
+		finishDrag(input)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if not dragging or not dragInputObj then
+		return
+	end
+	if input == dragInputObj then
+		if input.UserInputType == Enum.UserInputType.MouseMovement and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+			finishDrag(input)
+			return
+		end
+		local curPos = Vector2.new(input.Position.X, input.Position.Y)
+		local delta = curPos - dragStartScreen
+		local newX = dragStartOffset.X + delta.X
+		local newY = dragStartOffset.Y + delta.Y
+		panelBasePos = UDim2.new(panelBasePos.X.Scale, newX, panelBasePos.Y.Scale, newY)
+		panel.Position = panelBasePos
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input == dragInputObj then
+		finishDrag(input)
+	end
+end)
+
+UserInputService.WindowFocusReleased:Connect(function()
+	finishDrag(nil)
+end)
+
+-- 数値入力
+local function parsePercentInput(rawText)
+	if type(rawText) ~= "string" then
+		return nil
+	end
+	local cleaned = string.gsub(rawText, "%%", "")
+	cleaned = string.match(cleaned, "^%s*(.-)%s*$")
+	return tonumber(cleaned)
+end
+
+local function syncSpeedTextBoxes()
+	rcMiniSpeedBox.Text = tostring(moveSpeed)
+end
+
+local function syncTurnTextBoxes()
+	rcMiniTurnBox.Text = tostring(turnSpeed)
+end
+
+local function syncVertTextBoxes()
+	rcMiniVertBox.Text = tostring(verticalSpeed)
+end
+
+local function syncRollStrengthTextBoxes()
+	rcMiniRollBox.Text = tostring(rollStrengthPercent)
+end
+
+local function syncPitchStrengthTextBoxes()
+	rcMiniPitchBox.Text = tostring(pitchStrengthPercent)
+end
+
+local function applySpeedValue(rawText)
+	local num = tonumber(rawText)
+	if num and num > 0 then
+		moveSpeed = num
+		if moveSpeed < 71 and verticalSpeed < 51 and turnSpeed < 91 then
+			zeroSpeedElapsed = 0
+			releaseWeldedRider()
+		end
+	end
+	syncSpeedTextBoxes()
+end
+
+local function applyTurnValue(rawText)
+	local num = tonumber(rawText)
+	if num and num > 0 then
+		turnSpeed = num
+		if moveSpeed < 71 and verticalSpeed < 51 and turnSpeed < 91 then
+			zeroSpeedElapsed = 0
+			releaseWeldedRider()
+		end
+	end
+	syncTurnTextBoxes()
+end
+
+local function applyVertValue(rawText)
+	local num = tonumber(rawText)
+	if num and num > 0 then
+		verticalSpeed = num
+		if moveSpeed < 71 and verticalSpeed < 51 and turnSpeed < 91 then
+			zeroSpeedElapsed = 0
+			releaseWeldedRider()
+		end
+	end
+	syncVertTextBoxes()
+end
+
+local function applyRollStrengthValue(rawText)
+	local num = parsePercentInput(rawText)
+	if num and num >= 0 then
+		rollStrengthPercent = num
+	end
+	syncRollStrengthTextBoxes()
+end
+
+local function applyPitchStrengthValue(rawText)
+	local num = parsePercentInput(rawText)
+	if num and num >= 0 then
+		pitchStrengthPercent = num
+	end
+	syncPitchStrengthTextBoxes()
+end
+
+rcMiniSpeedBox.FocusLost:Connect(function()
+	applySpeedValue(rcMiniSpeedBox.Text)
+end)
+rcMiniTurnBox.FocusLost:Connect(function()
+	applyTurnValue(rcMiniTurnBox.Text)
+end)
+rcMiniVertBox.FocusLost:Connect(function()
+	applyVertValue(rcMiniVertBox.Text)
+end)
+rcMiniRollBox.FocusLost:Connect(function()
+	applyRollStrengthValue(rcMiniRollBox.Text)
+end)
+rcMiniPitchBox.FocusLost:Connect(function()
+	applyPitchStrengthValue(rcMiniPitchBox.Text)
+end)
+
+-- ================= ラジコン操作UI =================
+local activeButtonInputs = {}
+local activeDiagButtons = {}
+
+local function recomputeHoldStateFromInputs()
+	for k in pairs(holdState) do
+		holdState[k] = false
+	end
+	for _, entry in pairs(activeButtonInputs) do
+		if entry.stateKey then
+			holdState[entry.stateKey] = true
+		end
+	end
+	for _, keys in pairs(activeDiagButtons) do
+		for _, k in ipairs(keys) do
+			holdState[k] = true
+		end
+	end
+end
+
+local function bindHoldButton(button, stateKey)
+	button.InputBegan:Connect(function(input)
+		if not button.Active then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeButtonInputs[input] = {
+				stateKey = stateKey,
+				button = button,
+			}
+			recomputeHoldStateFromInputs()
+		end
+	end)
+	button.InputEnded:Connect(function(input)
+		if activeButtonInputs[input] then
+			activeButtonInputs[input] = nil
+			recomputeHoldStateFromInputs()
+		end
+	end)
+end
+
+local function bindDiagonalButton(button, stateKeys)
+	button.InputBegan:Connect(function(input)
+		if not button.Active then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeDiagButtons[button] = stateKeys
+			recomputeHoldStateFromInputs()
+		end
+	end)
+	local function releaseDiag()
+		if activeDiagButtons[button] then
+			activeDiagButtons[button] = nil
+			recomputeHoldStateFromInputs()
+		end
+	end
+	button.InputEnded:Connect(releaseDiag)
+	button.MouseButton1Up:Connect(releaseDiag)
+end
+
+UserInputService.InputEnded:Connect(function(input)
+	if activeButtonInputs[input] then
+		activeButtonInputs[input] = nil
+		recomputeHoldStateFromInputs()
+	end
+end)
+
+UserInputService.WindowFocusReleased:Connect(function()
+	table.clear(activeButtonInputs)
+	table.clear(activeDiagButtons)
+	recomputeHoldStateFromInputs()
+end)
+
+local function makeArrowButton(parent, xPos, yPos, w, h, arrowText, textSize)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(0, w, 0, h)
+	b.Position = UDim2.new(0, xPos, 0, yPos)
+	b.Text = arrowText
+	b.TextSize = textSize or 18
+	b.Font = Enum.Font.GothamBlack
+	b.TextColor3 = Color3.fromRGB(245, 245, 250)
+	b.BackgroundColor3 = GRAY_BTN_COLOR
+	b.BackgroundTransparency = 0.15
+	b.BorderSizePixel = 0
+	b.Active = true
+	b.Parent = parent
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+	return b
+end
+
+local fwdBtn = makeArrowButton(leftPad, 0, 0, 42, 42, "↑", 18)
+local bwdBtn = makeArrowButton(leftPad, 0, 48, 42, 42, "↓", 18)
+
+local rollingBtn = Instance.new("TextButton")
+rollingBtn.Size = UDim2.new(0, 76, 0, 22)
+rollingBtn.Position = UDim2.new(0, -17, 0, -52)
+rollingBtn.Text = "rolling/pitch: OFF"
+rollingBtn.TextSize = 7
+rollingBtn.Font = Enum.Font.GothamBold
+rollingBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+rollingBtn.BackgroundColor3 = GRAY_BTN_COLOR
+rollingBtn.BackgroundTransparency = 0.15
+rollingBtn.BorderSizePixel = 0
+rollingBtn.Active = true
+rollingBtn.Parent = leftPad
+Instance.new("UICorner", rollingBtn).CornerRadius = UDim.new(0, 6)
+
+local lowAltBtn = Instance.new("TextButton")
+lowAltBtn.Size = UDim2.new(0, 76, 0, 22)
+lowAltBtn.Position = UDim2.new(0, -17, 0, -78)
+lowAltBtn.Text = "15stud Vz<=5: OFF"
+lowAltBtn.TextSize = 7
+lowAltBtn.Font = Enum.Font.GothamBold
+lowAltBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+lowAltBtn.BackgroundColor3 = GRAY_BTN_COLOR
+lowAltBtn.BackgroundTransparency = 0.15
+lowAltBtn.BorderSizePixel = 0
+lowAltBtn.Active = true
+lowAltBtn.Parent = leftPad
+Instance.new("UICorner", lowAltBtn).CornerRadius = UDim.new(0, 6)
+
+local speedMeterBadge = Instance.new("Frame")
+speedMeterBadge.Size = UDim2.new(0, PAD_W, 0, 25)
+speedMeterBadge.Position = UDim2.new(0, 0, 0, -54)
+speedMeterBadge.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+speedMeterBadge.BackgroundTransparency = 0.25
+speedMeterBadge.BorderSizePixel = 0
+speedMeterBadge.Parent = rightPad
+Instance.new("UICorner", speedMeterBadge).CornerRadius = UDim.new(0, 6)
+
+local speedMeterLabel = Instance.new("TextLabel")
+speedMeterLabel.Size = UDim2.new(1, -8, 1, 0)
+speedMeterLabel.Position = UDim2.new(0, 4, 0, 0)
+speedMeterLabel.BackgroundTransparency = 1
+speedMeterLabel.Text = "speed/s: 0.0"
+speedMeterLabel.TextSize = 11
+speedMeterLabel.Font = Enum.Font.GothamBold
+speedMeterLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+speedMeterLabel.Parent = speedMeterBadge
+
+local rcMiniLookBtn = Instance.new("TextButton")
+rcMiniLookBtn.Size = UDim2.new(0, PAD_W, 0, 22)
+rcMiniLookBtn.Position = UDim2.new(0, 0, 0, -84)
+rcMiniLookBtn.Text = "Plate Cam: OFF"
+rcMiniLookBtn.TextSize = 9
+rcMiniLookBtn.Font = Enum.Font.GothamBold
+rcMiniLookBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+rcMiniLookBtn.BackgroundColor3 = GRAY_BTN_COLOR
+rcMiniLookBtn.BorderSizePixel = 0
+rcMiniLookBtn.AutoButtonColor = true
+rcMiniLookBtn.Active = true
+rcMiniLookBtn.ZIndex = 5
+rcMiniLookBtn.Parent = rightPad
+Instance.new("UICorner", rcMiniLookBtn).CornerRadius = UDim.new(0, 6)
+
+local upBtn = makeArrowButton(rightPad, CENTER_X, ROW1_Y, BTN_W, BTN_H, "↑", 18)
+local leftBtn = makeArrowButton(rightPad, LEFT_X, ROW2_Y, BTN_W, BTN_H, "←", 18)
+local rightBtn = makeArrowButton(rightPad, RIGHT_X, ROW2_Y, BTN_W, BTN_H, "→", 18)
+local downBtn = makeArrowButton(rightPad, CENTER_X, ROW3_Y, BTN_W, BTN_H, "↓", 18)
+
+-- 斜め4方向ボタン（旋回・垂直移動ボタンの間）
+local diagUpLeftBtn = makeArrowButton(rightPad, LEFT_X, ROW1_Y, BTN_W, BTN_H, "↖", 16)
+local diagUpRightBtn = makeArrowButton(rightPad, RIGHT_X, ROW1_Y, BTN_W, BTN_H, "↗", 16)
+local diagDownLeftBtn = makeArrowButton(rightPad, LEFT_X, ROW3_Y, BTN_W, BTN_H, "↙", 16)
+local diagDownRightBtn = makeArrowButton(rightPad, RIGHT_X, ROW3_Y, BTN_W, BTN_H, "↘", 16)
+
+local allDirectionalButtons = {
+	fwdBtn, bwdBtn, leftBtn, rightBtn, upBtn, downBtn,
+	diagUpLeftBtn, diagUpRightBtn, diagDownLeftBtn, diagDownRightBtn,
+}
+
+bindHoldButton(fwdBtn, "forward")
+bindHoldButton(bwdBtn, "backward")
+bindHoldButton(leftBtn, "turnLeft")
+bindHoldButton(rightBtn, "turnRight")
+bindHoldButton(upBtn, "up")
+bindHoldButton(downBtn, "down")
+
+bindDiagonalButton(diagUpLeftBtn, {"forward", "turnLeft"})
+bindDiagonalButton(diagUpRightBtn, {"forward", "turnRight"})
+bindDiagonalButton(diagDownLeftBtn, {"backward", "turnLeft"})
+bindDiagonalButton(diagDownRightBtn, {"backward", "turnRight"})
+
+-- 縦の高度メーター
+local ALT_METER_MAX_DIST = 1000
+local ALT_METER_MIN_DIST = -50
+local ALT_METER_SPAN = ALT_METER_MAX_DIST - ALT_METER_MIN_DIST
+local ALT_METER_W = 64
+local ALT_METER_H = 218
+local AXIS_X = 10
+local AXIS_CENTER_X = AXIS_X + 1
+
+local altMeterHolder = Instance.new("Frame")
+altMeterHolder.Size = UDim2.new(0, ALT_METER_W, 0, ALT_METER_H)
+altMeterHolder.Position = UDim2.new(0, RIGHT_X + BTN_W + 33, 0, ROW2_Y + math.floor((BTN_H - ALT_METER_H) / 2) - 45)
+altMeterHolder.BackgroundTransparency = 1
+altMeterHolder.Parent = rightPad
+
+local altHeaderLabel = Instance.new("TextLabel")
+altHeaderLabel.Size = UDim2.new(0, 28, 0, 12)
+altHeaderLabel.Position = UDim2.new(0, AXIS_CENTER_X - 14, 0, 12)
+altHeaderLabel.BackgroundTransparency = 1
+altHeaderLabel.Text = "ALT"
+altHeaderLabel.TextSize = 9
+altHeaderLabel.Font = Enum.Font.GothamBold
+altHeaderLabel.TextColor3 = Color3.fromRGB(230, 230, 238)
+altHeaderLabel.TextXAlignment = Enum.TextXAlignment.Center
+altHeaderLabel.Parent = altMeterHolder
+
+local altTopCapLabel = Instance.new("TextLabel")
+altTopCapLabel.Size = UDim2.new(0, 44, 0, 10)
+altTopCapLabel.Position = UDim2.new(0, AXIS_X + 6, 0, 21)
+altTopCapLabel.BackgroundTransparency = 1
+altTopCapLabel.Text = "1000+"
+altTopCapLabel.TextSize = 8
+altTopCapLabel.Font = Enum.Font.GothamBold
+altTopCapLabel.TextColor3 = Color3.fromRGB(190, 190, 200)
+altTopCapLabel.TextXAlignment = Enum.TextXAlignment.Left
+altTopCapLabel.Parent = altMeterHolder
+
+local altTrackArea = Instance.new("Frame")
+altTrackArea.Size = UDim2.new(1, 0, 1, -34)
+altTrackArea.Position = UDim2.new(0, 0, 0, 22)
+altTrackArea.BackgroundTransparency = 1
+altTrackArea.Parent = altMeterHolder
+
+local altAxisLine = Instance.new("Frame")
+altAxisLine.Size = UDim2.new(0, 2, 1, -6)
+altAxisLine.Position = UDim2.new(0, AXIS_X, 0, 3)
+altAxisLine.BackgroundColor3 = Color3.fromRGB(235, 235, 242)
+altAxisLine.BorderSizePixel = 0
+altAxisLine.Parent = altTrackArea
+
+local altTopTick = Instance.new("Frame")
+altTopTick.Size = UDim2.new(0, 6, 0, 2)
+altTopTick.Position = UDim2.new(0, AXIS_X - 4, 0, 3)
+altTopTick.BackgroundColor3 = Color3.fromRGB(235, 235, 242)
+altTopTick.BorderSizePixel = 0
+altTopTick.Parent = altTrackArea
+
+local altBotTick = Instance.new("Frame")
+altBotTick.Size = UDim2.new(0, 6, 0, 2)
+altBotTick.Position = UDim2.new(0, AXIS_X - 4, 1, -5)
+altBotTick.BackgroundColor3 = Color3.fromRGB(235, 235, 242)
+altBotTick.BorderSizePixel = 0
+altBotTick.Parent = altTrackArea
+
+for i = 1, 9 do
+	local midTick = Instance.new("Frame")
+	midTick.Size = UDim2.new(0, 4, 0, 1)
+	midTick.Position = UDim2.new(0, AXIS_X - 3, i / 10, 0)
+	midTick.BackgroundColor3 = Color3.fromRGB(175, 175, 186)
+	midTick.BackgroundTransparency = 0.35
+	midTick.BorderSizePixel = 0
+	midTick.Parent = altTrackArea
+end
+
+local function getTrackYForDistance(clampedDist, trackAreaHeight)
+	local spanH = math.max(trackAreaHeight - 8, 1)
+	local ratio = (clampedDist - ALT_METER_MIN_DIST) / ALT_METER_SPAN
+	return math.floor((1 - ratio) * spanH + 0.5) + 3
+end
+
+local initialZeroY = getTrackYForDistance(0, ALT_METER_H - 34)
+local altGroundLine = Instance.new("Frame")
+altGroundLine.Size = UDim2.new(0, 10, 0, 2)
+altGroundLine.Position = UDim2.new(0, AXIS_X - 4, 0, initialZeroY)
+altGroundLine.BackgroundColor3 = Color3.fromRGB(120, 220, 145)
+altGroundLine.BorderSizePixel = 0
+altGroundLine.ZIndex = 2
+altGroundLine.Parent = altTrackArea
+
+local altGroundLabel = Instance.new("TextLabel")
+altGroundLabel.Size = UDim2.new(0, 44, 0, 10)
+altGroundLabel.Position = UDim2.new(0, AXIS_X + 7, 0, initialZeroY - 4)
+altGroundLabel.BackgroundTransparency = 1
+altGroundLabel.Text = "GND 0"
+altGroundLabel.TextSize = 7
+altGroundLabel.Font = Enum.Font.GothamBold
+altGroundLabel.TextColor3 = Color3.fromRGB(145, 235, 165)
+altGroundLabel.TextXAlignment = Enum.TextXAlignment.Left
+altGroundLabel.ZIndex = 2
+altGroundLabel.Parent = altTrackArea
+
+local altMarkerBar = Instance.new("Frame")
+altMarkerBar.Size = UDim2.new(0, 8, 0, 2)
+altMarkerBar.Position = UDim2.new(0, AXIS_X - 4, 0, initialZeroY)
+altMarkerBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+altMarkerBar.BorderSizePixel = 0
+altMarkerBar.ZIndex = 3
+altMarkerBar.Parent = altTrackArea
+
+local READOUT_W = 24
+local READOUT_H = 14
+local altReadoutBadge = Instance.new("Frame")
+altReadoutBadge.Size = UDim2.new(0, READOUT_W, 0, READOUT_H)
+altReadoutBadge.Position = UDim2.new(0, AXIS_X + 6, 0, initialZeroY - math.floor(READOUT_H / 2))
+altReadoutBadge.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+altReadoutBadge.BackgroundTransparency = 0.45
+altReadoutBadge.BorderSizePixel = 0
+altReadoutBadge.ZIndex = 5
+altReadoutBadge.Parent = altTrackArea
+Instance.new("UICorner", altReadoutBadge).CornerRadius = UDim.new(0, 4)
+
+local altReadoutLabel = Instance.new("TextLabel")
+altReadoutLabel.Size = UDim2.new(1, 0, 1, 0)
+altReadoutLabel.Position = UDim2.new(0, 0, 0, 0)
+altReadoutLabel.BackgroundTransparency = 1
+altReadoutLabel.Text = "0.0"
+altReadoutLabel.TextSize = 9
+altReadoutLabel.Font = Enum.Font.GothamBold
+altReadoutLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+altReadoutLabel.TextXAlignment = Enum.TextXAlignment.Center
+altReadoutLabel.TextYAlignment = Enum.TextYAlignment.Center
+altReadoutLabel.ZIndex = 6
+altReadoutLabel.Parent = altReadoutBadge
+
+local altBotCapLabel = Instance.new("TextLabel")
+altBotCapLabel.Size = UDim2.new(0, 44, 0, 10)
+altBotCapLabel.Position = UDim2.new(0, AXIS_X + 6, 1, -9)
+altBotCapLabel.BackgroundTransparency = 1
+altBotCapLabel.Text = "-50"
+altBotCapLabel.TextSize = 8
+altBotCapLabel.Font = Enum.Font.GothamBold
+altBotCapLabel.TextColor3 = Color3.fromRGB(190, 190, 200)
+altBotCapLabel.TextXAlignment = Enum.TextXAlignment.Left
+altBotCapLabel.Parent = altTrackArea
+
+local function updateAltitudeMeter(dist)
+	if not platePart or not platePart.Parent then
+		altMeterHolder.Visible = false
+		return
+	end
+	altMeterHolder.Visible = isRcMode or (rcAnimProgress > 0.005)
+	local areaH = (altTrackArea.AbsoluteSize.Y > 10) and altTrackArea.AbsoluteSize.Y or (ALT_METER_H - 34)
+	local zeroY = getTrackYForDistance(0, areaH)
+	altGroundLine.Position = UDim2.new(0, AXIS_X - 4, 0, zeroY)
+	altGroundLabel.Position = UDim2.new(0, AXIS_X + 7, 0, zeroY - 4)
+	if dist then
+		local clampedDist = math.clamp(dist, ALT_METER_MIN_DIST, ALT_METER_MAX_DIST)
+		local targetOffset = getTrackYForDistance(clampedDist, areaH)
+		altMarkerBar.Visible = true
+		altMarkerBar.Position = UDim2.new(0, AXIS_X - 4, 0, targetOffset)
+		local badgeCenterY = targetOffset + 1
+		local badgeY = math.clamp(badgeCenterY - math.floor(READOUT_H / 2), 0, math.max(areaH - READOUT_H, 0))
+		altReadoutBadge.Position = UDim2.new(0, AXIS_X + 6, 0, badgeY)
+		altReadoutLabel.Text = string.format("%.1f", dist)
+	else
+		altMarkerBar.Visible = false
+		local badgeY = math.clamp((zeroY + 1) - math.floor(READOUT_H / 2), 0, math.max(areaH - READOUT_H, 0))
+		altReadoutBadge.Position = UDim2.new(0, AXIS_X + 6, 0, badgeY)
+		altReadoutLabel.Text = "---"
+	end
+end
+
+local function syncLookButtons()
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	local txt = "Plate Cam: " .. (facePlateDir and "ON" or "OFF")
+	local col = (not hasPlate) and GRAY_BTN_DISABLED_COLOR or (facePlateDir and GRAY_BTN_ACTIVE_COLOR or GRAY_BTN_COLOR)
+	local txtCol = hasPlate and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(140, 140, 148)
+	facePlateBtn.Text = txt
+	facePlateBtn.BackgroundColor3 = col
+	facePlateBtn.TextColor3 = txtCol
+	facePlateBtn.Active = hasPlate and (not isRcMode) and (not isCollapsed)
+	rcMiniLookBtn.Text = txt
+	rcMiniLookBtn.BackgroundColor3 = col
+	rcMiniLookBtn.TextColor3 = txtCol
+	rcMiniLookBtn.Active = hasPlate
+end
+
+local function syncRollingButton()
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	rollingBtn.Text = "rolling/pitch: " .. (rollingEnabled and "ON" or "OFF")
+	rollingBtn.Active = hasPlate
+	rollingBtn.Visible = hasPlate
+	if not hasPlate then
+		rollingBtn.BackgroundColor3 = GRAY_BTN_DISABLED_COLOR
+		rollingBtn.TextColor3 = Color3.fromRGB(140, 140, 148)
+	elseif rollingEnabled then
+		rollingBtn.BackgroundColor3 = GRAY_BTN_ACTIVE_COLOR
+		rollingBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	else
+		rollingBtn.BackgroundColor3 = GRAY_BTN_COLOR
+		rollingBtn.TextColor3 = Color3.fromRGB(245, 245, 250)
+	end
+end
+
+local function syncLowAltButton()
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	lowAltBtn.Text = "15stud Vz<=5: " .. (lowAltLimitEnabled and "ON" or "OFF")
+	lowAltBtn.Active = hasPlate
+	lowAltBtn.Visible = hasPlate
+	if not hasPlate then
+		lowAltBtn.BackgroundColor3 = GRAY_BTN_DISABLED_COLOR
+		lowAltBtn.TextColor3 = Color3.fromRGB(140, 140, 148)
+	elseif lowAltLimitEnabled then
+		lowAltBtn.BackgroundColor3 = GRAY_BTN_ACTIVE_COLOR
+		lowAltBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	else
+		lowAltBtn.BackgroundColor3 = GRAY_BTN_COLOR
+		lowAltBtn.TextColor3 = Color3.fromRGB(245, 245, 250)
+	end
+end
+
+local function syncPlateButtonsState()
+	local hasPlate = (platePart ~= nil and platePart.Parent ~= nil)
+	if not hasPlate then
+		isCollapsed = false
+	end
+	plateBtn.Text = hasPlate and "Move Plate" or "Spawn Plate"
+	for _, btn in ipairs(allDirectionalButtons) do
+		btn.Visible = hasPlate
+		btn.Active = hasPlate
+		btn.BackgroundColor3 = hasPlate and GRAY_BTN_COLOR or GRAY_BTN_DISABLED_COLOR
+		btn.TextColor3 = hasPlate and Color3.fromRGB(245, 245, 250) or Color3.fromRGB(140, 140, 148)
+	end
+	rcMiniLookBtn.Visible = hasPlate
+	altMeterHolder.Visible = hasPlate and (isRcMode or (rcAnimProgress > 0.005))
+	stepAngleClockVisibility(0)
+	syncRollingButton()
+	syncLowAltButton()
+	syncWeldButtonUI()
+	if not hasPlate then
+		table.clear(activeButtonInputs)
+		table.clear(activeDiagButtons)
+		recomputeHoldStateFromInputs()
+		if facePlateDir then
+			setFacePlateMode(false)
+		end
+	end
+	syncLookButtons()
+	updatePanelLayout()
+end
+
+rollingBtn.Activated:Connect(function()
+	if not platePart or not platePart.Parent then
+		return
+	end
+	rollingEnabled = not rollingEnabled
+	lockedCamHeightOffset = nil
+	lockedCamTotalDist = nil
+	syncRollingButton()
+	stepAngleClockVisibility(0)
+end)
+
+lowAltBtn.Activated:Connect(function()
+	if not platePart or not platePart.Parent then
+		return
+	end
+	lowAltLimitEnabled = not lowAltLimitEnabled
+	syncLowAltButton()
+end)
+
+local function toggleFacePlateMode()
+	if not platePart or not platePart.Parent then
+		return
+	end
+	setFacePlateMode(not facePlateDir)
+	syncLookButtons()
+end
+
+facePlateBtn.Activated:Connect(toggleFacePlateMode)
+rcMiniLookBtn.Activated:Connect(toggleFacePlateMode)
+
+local function spawnOrMovePlate()
+	zeroSpeedElapsed = 0
+	releaseWeldedRider()
+	local char = player.Character
+	local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head"))
+	local basePos = root and (root.Position - Vector3.new(0, 3, 0)) or Vector3.new(0, 3, 0)
+	local lookVec = Vector3.new(0, 0, -1)
+	if root then
+		local flat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+		if flat.Magnitude > 0.001 then
+			lookVec = flat.Unit
+		end
+	end
+	currentHeadingYawRad = extractYawFromLookVector(lookVec)
+	local nextPlateCF = CFrame.new(basePos) * CFrame.Angles(0, currentHeadingYawRad, 0)
+	currentRollDeg = 0
+	rollAccelElapsed = 0
+	rollAccelStartDeg = 0
+	rollAccelTargetDeg = 0
+	rollAccelActive = false
+	currentPitchDeg = 0
+	currentPitchRateDeg = 0
+	currentVertSpeedSigned = 0
+	currentYawDegPerSec = 0
+	if platePart and platePart.Parent then
+		platePart.CFrame = nextPlateCF
+		platePart.AssemblyLinearVelocity = Vector3.zero
+		platePart.AssemblyAngularVelocity = Vector3.zero
+		targetCF = nextPlateCF
+		updateAttachedParts(0, Vector3.zero, Vector3.zero)
+	else
+		clearAttached()
+		isWeldedState = false
+		local part = Instance.new("Part")
+		part.Name = "CompactRCPlate"
+		part.Size = Vector3.new(6, 1, 6)
+		part.CFrame = nextPlateCF
+		part.Anchored = true
+		part.CanCollide = true
+		part.Material = Enum.Material.DiamondPlate
+		part.BrickColor = BrickColor.new("Dark stone grey")
+		part.Parent = workspace
+		platePart = part
+		targetCF = part.CFrame
+	end
+	currentMoveSpeed = 0
+	accelProgressDist = 0
+	decelRemainingDist = 0
+	lastFwdBwdSign = 0
+	isDeceleratingNow = false
+	isExternalMoved = false
+	currentLinearVel = Vector3.zero
+	currentAngularVel = Vector3.zero
+	syncPlateButtonsState()
+	if facePlateDir then
+		startPlateCameraSync()
+	end
+end
+
+local function deletePlate()
+	zeroSpeedElapsed = 0
+	releaseWeldedRider()
+	clearAttached()
+	isWeldedState = false
+	isCollapsed = false
+	if platePart and platePart.Parent then
+		platePart:Destroy()
+	end
+	platePart = nil
+	targetCF = nil
+	currentHeadingYawRad = 0
+	currentRollDeg = 0
+	rollAccelElapsed = 0
+	rollAccelStartDeg = 0
+	rollAccelTargetDeg = 0
+	rollAccelActive = false
+	currentPitchDeg = 0
+	currentPitchRateDeg = 0
+	currentMoveSpeed = 0
+	accelProgressDist = 0
+	decelRemainingDist = 0
+	lastFwdBwdSign = 0
+	isDeceleratingNow = false
+	currentVertSpeedSigned = 0
+	currentYawDegPerSec = 0
+	isExternalMoved = false
+	currentLinearVel = Vector3.zero
+	currentAngularVel = Vector3.zero
+	if facePlateDir then
+		setFacePlateMode(false)
+	end
+	syncPlateButtonsState()
+end
+
+local function setRcMode(enabled)
+	isRcMode = enabled
+	syncSpeedTextBoxes()
+	syncTurnTextBoxes()
+	syncVertTextBoxes()
+	syncRollStrengthTextBoxes()
+	syncPitchStrengthTextBoxes()
+	syncPlateButtonsState()
+	if isRcMode then
+		rcToggleBtn.Text = "RC: ON"
+		rcToggleBtn.BackgroundColor3 = GRAY_BTN_ACTIVE_COLOR
+	else
+		rcToggleBtn.Text = "RC: OFF"
+		rcToggleBtn.BackgroundColor3 = GRAY_BTN_COLOR
+		table.clear(activeButtonInputs)
+		table.clear(activeDiagButtons)
+		recomputeHoldStateFromInputs()
+	end
+	stepGuiAnimations(0)
+end
+
+plateBtn.Activated:Connect(function()
+	spawnOrMovePlate()
+end)
+
+deletePlateBtn.Activated:Connect(function()
+	deletePlate()
+end)
+
+weldToggleBtn.Activated:Connect(function()
+	if not platePart or not platePart.Parent then
+		return
+	end
+	if not isWeldedState then
+		local added = registerAttached()
+		if added > 0 or #attachedData > 0 then
+			isWeldedState = true
+		else
+			isWeldedState = false
+		end
+	else
+		clearAttached()
+		isWeldedState = false
+	end
+	syncWeldButtonUI()
+end)
+
+rcToggleBtn.Activated:Connect(function()
+	setRcMode(not isRcMode)
+end)
+
+rcMiniBtn.Activated:Connect(function()
+	setRcMode(false)
+end)
+
+syncPlateButtonsState()
+stepGuiAnimations(0)
+
+RunService.Heartbeat:Connect(function(dt)
+	if facePlateDir and (not plateCamBound) then
+		startPlateCameraSync()
+	end
+	if not platePart or not platePart.Parent then
+		if platePart ~= nil then
+			platePart = nil
+			targetCF = nil
+			isWeldedState = false
+			syncPlateButtonsState()
+		end
+		zeroSpeedElapsed = 0
+		releaseWeldedRider()
+		speedMeterLabel.Text = "speed/s: 0.0"
+		updateAltitudeMeter(nil)
+		updateAngleClock(0, 0, nil, dt)
+		stepGuiAnimations(dt)
+		return
+	end
+
+	local clampedDt = math.min(dt, 0.05)
+	local baseCF = targetCF or platePart.CFrame
+	local altDist = measurePlateGroundDistance(platePart)
+
+	local horizInput = isRcMode and ((holdState.forward and 1 or 0) - (holdState.backward and 1 or 0)) or 0
+	local vertInput = isRcMode and ((holdState.up and 1 or 0) - (holdState.down and 1 or 0)) or 0
+	local yawInput = isRcMode and ((holdState.turnLeft and 1 or 0) - (holdState.turnRight and 1 or 0)) or 0
+
+	local accelDist = math.clamp(moveSpeed / 2, 0, 20)
+	local decelDist = math.clamp(moveSpeed / 2, 0, 10)
+	isDeceleratingNow = false
+
+	if horizInput ~= 0 and clampedDt > 0 then
+		if lastFwdBwdSign ~= 0 and horizInput ~= lastFwdBwdSign then
+			decelRemainingDist = math.max(decelRemainingDist, decelDist * math.clamp(currentMoveSpeed / math.max(moveSpeed, 0.001), 0.1, 1))
+			accelProgressDist = 0
+		end
+		lastFwdBwdSign = horizInput
+		local nextMoveSpd, nextProg = stepConstantAccelSpeed(currentMoveSpeed, moveSpeed, accelProgressDist, accelDist, clampedDt)
+		currentMoveSpeed = nextMoveSpd
+		accelProgressDist = nextProg
+		decelRemainingDist = math.clamp(decelDist * (currentMoveSpeed / math.max(moveSpeed, 0.001)), 0, decelDist)
+	elseif clampedDt > 0 and (currentMoveSpeed > 0 or decelRemainingDist > 0) and lastFwdBwdSign ~= 0 then
+		isDeceleratingNow = true
+		if decelRemainingDist <= 0 and currentMoveSpeed > 0 then
+			decelRemainingDist = math.clamp(decelDist * (currentMoveSpeed / math.max(moveSpeed, 0.001)), 0.05, decelDist)
+		end
+		local nextMoveSpd, nextRem = stepDistanceDecelSpeed(currentMoveSpeed, moveSpeed, decelRemainingDist, decelDist, clampedDt)
+		currentMoveSpeed = nextMoveSpd
+		decelRemainingDist = nextRem
+		accelProgressDist = accelDist * math.clamp(currentMoveSpeed / math.max(moveSpeed, 0.001), 0, 1)
+		if currentMoveSpeed <= 0 then
+			lastFwdBwdSign = 0
+		end
+	else
+		currentMoveSpeed = 0
+		accelProgressDist = 0
+		decelRemainingDist = 0
+		lastFwdBwdSign = 0
+	end
+
+	currentVertSpeedSigned = stepVerticalVelocityWithLowAlt(
+		currentVertSpeedSigned,
+		vertInput,
+		verticalSpeed,
+		altDist,
+		lowAltLimitEnabled,
+		clampedDt
+	)
+	currentYawDegPerSec = stepYawVelocity(currentYawDegPerSec, yawInput, turnSpeed, clampedDt)
+
+	local yawSpeedRad = math.rad(currentYawDegPerSec)
+	local vertSpeedVal = currentVertSpeedSigned
+	local isVertMoving = (math.abs(vertSpeedVal) > 0.0001)
+	local isTurningMoving = (math.abs(currentYawDegPerSec) > 0.0001)
+	local hasFwdBwdMotion = (currentMoveSpeed > 0) and (lastFwdBwdSign ~= 0)
+
+	local targetRollDeg = computeTargetRollDeg(
+		hasFwdBwdMotion and currentMoveSpeed or 0,
+		currentYawDegPerSec,
+		rollingEnabled,
+		hasFwdBwdMotion,
+		isTurningMoving
+	)
+	local rollAccelDuration = math.clamp((math.max(turnSpeed, 0) / 10) * 0.1, 0, 1.5)
+	local isAcceleratingRoll = (math.abs(targetRollDeg) > 0.001) and (math.abs(targetRollDeg) >= math.abs(currentRollDeg) - 0.001)
+	if not isAcceleratingRoll then
+		rollAccelActive = false
+		rollAccelElapsed = 0
+		local returnRate = 10.0
+		local rollLerpAlpha = 1 - math.exp(-returnRate * clampedDt)
+		currentRollDeg = currentRollDeg + (targetRollDeg - currentRollDeg) * rollLerpAlpha
+	elseif rollAccelDuration <= 0.0001 then
+		rollAccelActive = false
+		rollAccelElapsed = 0
+		currentRollDeg = targetRollDeg
+	else
+		if not rollAccelActive or math.abs(targetRollDeg - rollAccelTargetDeg) > 0.05 then
+			rollAccelActive = true
+			rollAccelElapsed = 0
+			rollAccelStartDeg = currentRollDeg
+			rollAccelTargetDeg = targetRollDeg
+		end
+		rollAccelElapsed = math.min(rollAccelDuration, rollAccelElapsed + clampedDt)
+		local alpha = math.clamp(rollAccelElapsed / rollAccelDuration, 0, 1)
+		currentRollDeg = rollAccelStartDeg + (rollAccelTargetDeg - rollAccelStartDeg) * alpha
+		if alpha >= 1 then
+			rollAccelActive = false
+			currentRollDeg = rollAccelTargetDeg
+		end
+	end
+	if math.abs(currentRollDeg) < 0.005 and math.abs(targetRollDeg) < 0.005 then
+		currentRollDeg = 0
+		rollAccelActive = false
+		rollAccelElapsed = 0
+	end
+
+	currentPitchDeg, currentPitchRateDeg = stepPitchDeg(
+		currentPitchDeg,
+		currentPitchRateDeg,
+		hasFwdBwdMotion and currentMoveSpeed or 0,
+		vertSpeedVal,
+		lastFwdBwdSign,
+		hasFwdBwdMotion,
+		rollingEnabled,
+		clampedDt
+	)
+
+	local isMovingNow = hasFwdBwdMotion or isTurningMoving or isVertMoving or (math.abs(currentRollDeg) > 0.001) or (math.abs(currentPitchDeg) > 0.001)
+	if isMovingNow then
+		local totalHorizDist = hasFwdBwdMotion and (currentMoveSpeed * lastFwdBwdSign * clampedDt) or 0
+		local totalVertDist = vertSpeedVal * clampedDt
+		local totalYaw = yawSpeedRad * clampedDt
+		local maxStepDist = math.max(math.abs(totalHorizDist), math.abs(totalVertDist))
+		local steps = math.clamp(math.ceil(maxStepDist / 1.5), 1, 24)
+		local subDt = clampedDt / steps
+		local stepYaw = totalYaw / steps
+		local curPos = baseCF.Position
+		local yawAngle = currentHeadingYawRad
+		for _ = 1, steps do
+			yawAngle = yawAngle + stepYaw
+			local stepHeadingCF = CFrame.Angles(0, yawAngle, 0)
+			local flatLook = stepHeadingCF.LookVector
+			local moveVec = Vector3.zero
+			if hasFwdBwdMotion then
+				moveVec = moveVec + flatLook * (currentMoveSpeed * lastFwdBwdSign * subDt)
+			end
+			if vertSpeedVal ~= 0 then
+				moveVec = moveVec + Vector3.new(0, vertSpeedVal * subDt, 0)
+			end
+			curPos = curPos + moveVec
+		end
+		currentHeadingYawRad = yawAngle
+		local headingCF = CFrame.new(curPos) * CFrame.Angles(0, currentHeadingYawRad, 0)
+		local nextCF = headingCF * CFrame.Angles(math.rad(currentPitchDeg), 0, math.rad(currentRollDeg))
+		targetCF = nextCF
+		local newPos = nextCF.Position
+		if clampedDt > 0 then
+			currentLinearVel = (newPos - baseCF.Position) / clampedDt
+			currentAngularVel = Vector3.new(0, totalYaw / clampedDt, 0)
+		else
+			currentLinearVel = Vector3.zero
+			currentAngularVel = Vector3.zero
+		end
+		platePart.AssemblyLinearVelocity = currentLinearVel
+		platePart.AssemblyAngularVelocity = currentAngularVel
+		platePart.CFrame = nextCF
+		updateAttachedParts(clampedDt, currentLinearVel, currentAngularVel)
+		syncRidersWithPlateDelta(baseCF, nextCF, clampedDt, true, isDeceleratingNow, currentMoveSpeed, currentLinearVel, isVertMoving, isTurningMoving)
+	else
+		currentLinearVel = Vector3.zero
+		currentAngularVel = Vector3.zero
+		if not targetCF then
+			targetCF = platePart.CFrame
+		end
+		if not isExternalMoved then
+			platePart.CFrame = targetCF
+			platePart.AssemblyLinearVelocity = Vector3.zero
+			platePart.AssemblyAngularVelocity = Vector3.zero
+			updateAttachedParts(clampedDt, Vector3.zero, Vector3.zero)
+			syncRidersWithPlateDelta(baseCF, targetCF, clampedDt, false, false, 0, Vector3.zero, false, false)
+		end
+	end
+
+	speedMeterLabel.Text = string.format("speed/s: %.1f", currentLinearVel.Magnitude)
+	updateAltitudeMeter(altDist)
+	updateAngleClock(currentRollDeg, currentPitchDeg, altDist, clampedDt)
+	stepGuiAnimations(clampedDt)
+end)
